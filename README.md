@@ -22,7 +22,7 @@
 
 ## 演示视频
 
-https://cdn.jsdelivr.net/gh/puck-muling/peer-agent@c6282b7c1880ca8c64e3f3b6b0c66054c79d1629/docs/assets/demo.mp4
+https://github.com/user-attachments/assets/6e51e140-c110-4447-9d02-287796e750cd
 
 ▶ [备用观看直链 / 下载 MP4](https://cdn.jsdelivr.net/gh/puck-muling/peer-agent@c6282b7c1880ca8c64e3f3b6b0c66054c79d1629/docs/assets/demo.mp4)（2 分 21 秒，中文旁白与字幕）
 
