@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.1.8] - 2026-12-01
+
+### Added
+- **Concurrent Codex image generation & staging isolation (`bin/peer`, `templates/image.md`, `skills/claude/codex`, `skills/antigravity/codex`)**:
+  - Added multi-slot image concurrency (`image_concurrency` `1–3`, default `1`, `config.example.json`) using `flock` slots (`image.lock`, `image.lock.1`, ...), with `waiting_slot` state tracking, `image_queue_timeout_seconds` (default `1200`), and `LaunchGate` coordinating STOP checks and shared launch throttling (`image_launch_gap_seconds`, default `[10, 20]` seconds with a 5s floor outside test mode).
+  - Isolated `image` writes into per-run staging directories (`runs/<run_id>/work/out/`): Codex writes staged images and `manifest.json`, and `publish_image_outputs` validates paths against project root / `--add-dir` boundaries (rejecting symlinks and `.git`/`.peer-review`) and publishes atomically with `os.link` without overwriting existing targets.
+  - Added per-project read/write coordination lock (`project.rw`): multiple `image` runs hold shared locks concurrently while `exec` takes an exclusive lock, preventing `image` and `exec` from racing on the same project without scanning the whole repo for snapshots.
+  - `peer wait` now accepts multiple `run_id` arguments, prints each finished run as it completes, outputs a summary, and preserves exit-code priority (`11` unknown > `10` still running > `12` failed > `0`).
+  - `peer doctor` reports slot occupancy and next-allowed image launch timing.
+- **Count-based image routing (`peer route`)**: recognizes count phrases such as `出 5 张分镜图` / `画几幅插画` (`ROUTE_IMAGE_COUNT_RE`) while excluding read-only verbs like `找出 / 挑出 / 列出`.
+- **Image input token soft warning (`bin/peer`)**: emits a non-fatal warning in `response.md` (without triggering `STOP`) when an image run's input exceeds `500,000` tokens.
+
+### Changed
+- **Default `--effort high` and `max` capability guidance (`skills/*/*/SKILL.md`)**: updated all four host skills (`claude/codex`, `antigravity/codex`, `antigravity/claude`, `codex/claude`) to default explicitly to `--effort high`, distinguish `xhigh` ("超高") vs `max` ("最高"), check model limits before using `max`, and adapt Codex `/claude` permission wording for already-open sessions.
+- **Batch image skill workflows (`skills/claude/codex`, `skills/antigravity/codex`)**: added multi-image batch workflows that validate every request with `peer route` before submitting any `ask`, launch all `ask` calls sequentially, and wait once via multi-ID `peer wait`.
+- **Configuration & docs (`config.example.json`, `README*.md`, `SECURITY.md`)**: updated defaults, configuration tables, and security documentation to match `0.1.8`.
+
+### Fixed
+- **Write-lock release & shared JSON race hardening (`bin/peer`)**: `release_write_lock` now serializes via `_WriteLockGuard` and verifies both `run_id` and `inode` before removing a lock; `write_json` uses unique temporary filenames per PID/counter; running image workers recheck `STOP` every 5 seconds and terminate promptly if another worker triggers the circuit breaker.
+- **Tests (`tests/test_peer.py`)**: updated lock-fallback, `SKILL.md` bash-block, and version checks for `0.1.8`, and added unit coverage for `config.example.json` parity, count-based image routing, non-overwriting staged publishing, `project.rw` & multi-slot concurrent image workers, multi-ID `peer wait`, and the 500k image token soft warning.
+
 ## [0.1.6] - 2026-11-03
 
 ### Fixed

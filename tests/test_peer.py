@@ -585,7 +585,7 @@ class TestPeerExtended(unittest.TestCase):
             hostile = template.format(marker=marker)
             with self.subTest(case=i):
                 blocks = self.skill_bash_blocks(content.replace("$ARGUMENTS", hostile))
-                self.assertEqual(len(blocks), 2)
+                self.assertEqual(len(blocks), 3)
                 for block in blocks:
                     res = subprocess.run(["bash", "-n", "-c", block], capture_output=True, text=True)
                     self.assertEqual(res.returncode, 0, res.stderr)
@@ -617,10 +617,41 @@ class TestPeerExtended(unittest.TestCase):
                 self.assertIn("RUN-1", calls)  # wait 只针对 ask 返回的运行编号
 
         # 未替换占位符或路径不符时必须拒绝运行
-        res = subprocess.run(["bash", "-c", self.skill_bash_blocks(content)[1]], cwd=self.test_dir, env=env,
-                             capture_output=True, text=True)
-        self.assertEqual(res.returncode, 5)
-        self.assertIn("REQ_FILE", res.stderr)
+        for idx in (1, 2):
+            res = subprocess.run(["bash", "-c", self.skill_bash_blocks(content)[idx]], cwd=self.test_dir, env=env,
+                                 capture_output=True, text=True)
+            self.assertEqual(res.returncode, 5)
+            self.assertIn("REQ_FILE", res.stderr)
+
+        # 批量出图第 3 块：先全部判定、任一非 image 全部不发，全部合格后逐张 ask 并单次 wait
+        batch_dir = os.path.realpath(os.path.join(self.test_dir, "proj-batch"))
+        req_dir = os.path.join(batch_dir, ".peer-review", "requests")
+        os.makedirs(req_dir)
+        img1 = os.path.join(req_dir, "20261201-000001-1-claude-codex.md")
+        img2 = os.path.join(req_dir, "20261201-000002-2-claude-codex.md")
+        bad = os.path.join(req_dir, "20261201-000003-3-claude-codex.md")
+        for p, body in ((img1, "# 任务\n出 2 张分镜图\n"), (img2, "# 任务\n生成图片\n"), (bad, "# 任务\n审阅图片\n")):
+            with open(p, "w", encoding="utf-8") as f:
+                f.write(body)
+        batch_block = self.skill_bash_blocks(content)[2]
+        if os.path.exists(stub_log):
+            os.remove(stub_log)
+        res = subprocess.run(
+            ["bash", "-c", batch_block.replace("'__REQ_FILE_1__' '__REQ_FILE_2__'", "'%s' '%s'" % (img1, bad))],
+            cwd=batch_dir, env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(res.returncode, 6, res.stdout + res.stderr)
+        self.assertFalse(os.path.exists(stub_log), "任一请求不是 image 时不得调用 ask")
+
+        res = subprocess.run(
+            ["bash", "-c", batch_block.replace("'__REQ_FILE_1__' '__REQ_FILE_2__'", "'%s' '%s'" % (img1, img2))],
+            cwd=batch_dir, env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        with open(stub_log, encoding="utf-8") as f:
+            calls = f.read().splitlines()
+        self.assertEqual(calls.count("ask"), 2)
+        self.assertEqual(calls.count("wait"), 1)
 
     def test_claude_skill_routing_review_verbs_beat_edit_words(self):
         """审阅类动词必须优先于修改类词，避免“审阅当前修改”被误升级为 exec"""
@@ -694,12 +725,15 @@ class TestPeerExtended(unittest.TestCase):
                 data = json.loads(f.readline())
             self.assertEqual(data.get("test"), 123)
 
-            # 测试 ImageGlobalLock 在无 fcntl 时优雅降级不报错（锁文件指向临时目录，不依赖真实 ~/.peer-review）
+            # 测试多槽位 _flock_fd 与 LaunchGate 在无 fcntl 时优雅降级不报错（锁文件指向临时目录，不依赖真实 ~/.peer-review）
             lock_dir = os.path.join(self.test_dir, "fresh-home", ".peer-review")
             with patch.object(peer, "IMAGE_LOCK_PATH", os.path.join(lock_dir, "image.lock")), \
-                 patch.object(peer, "IMAGE_COOLDOWN_PATH", os.path.join(lock_dir, "last_image_time.json")):
-                with peer.ImageGlobalLock("run_mock_win"):
-                    self.assertTrue(True)
+                 patch.object(peer, "LAUNCH_GATE_PATH", os.path.join(lock_dir, "launch.gate")):
+                fd = peer._flock_fd(peer.image_slot_path(0))
+                self.assertIsNotNone(fd)
+                peer._close_fd(fd)
+                with peer.LaunchGate():
+                    self.assertTrue(os.path.exists(peer.LAUNCH_GATE_PATH))
 
 
 class TestHardeningFixes(unittest.TestCase):
@@ -757,9 +791,17 @@ class TestHardeningFixes(unittest.TestCase):
     def test_image_lock_creates_missing_parent_dir(self):
         lock_dir = os.path.join(self.test_dir, "not", "yet", "created")
         with patch.object(peer, "IMAGE_LOCK_PATH", os.path.join(lock_dir, "image.lock")), \
-             patch.object(peer, "IMAGE_COOLDOWN_PATH", os.path.join(lock_dir, "last_image_time.json")):
-            with peer.ImageGlobalLock("run_mock_dir"):
+             patch.object(peer, "LAUNCH_GATE_PATH", os.path.join(lock_dir, "launch.gate")):
+            self.assertEqual(peer.image_slot_path(0), os.path.join(lock_dir, "image.lock"))
+            self.assertEqual(peer.image_slot_path(1), os.path.join(lock_dir, "image.lock.1"))
+            fd = peer._flock_fd(peer.image_slot_path(0))
+            self.assertIsNotNone(fd)
+            try:
                 self.assertTrue(os.path.exists(os.path.join(lock_dir, "image.lock")))
+            finally:
+                peer._close_fd(fd)
+            with peer.LaunchGate():
+                self.assertTrue(os.path.exists(os.path.join(lock_dir, "launch.gate")))
 
     def test_terminate_child_uses_process_group_on_posix(self):
         """进程组号直接取 child.pid，不调用 os.getpgid（直接子进程已回收时它会报 ESRCH）。"""
@@ -2300,6 +2342,306 @@ class TestBootstrap(unittest.TestCase):
                 content = f.read()
             bad_vars = re.findall(r"\$([A-Za-z_][A-Za-z0-9_]*)([\u0080-\uffff])", content)
             self.assertEqual(bad_vars, [], f"{script_name} 中存在紧邻非 ASCII 字符的未加花括号变量，在 macOS bash 3.2 set -u 下会报错")
+
+
+class TestConcurrentImageAndHardening018(unittest.TestCase):
+    """覆盖 0.1.7–0.1.8：并发出图槽位、暂存无覆盖发布、读写协调锁、计数生图路由、多编号等待与 50 万预警线。"""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.test_dir = os.path.realpath(tmp.name)
+        self.peer_home = os.path.join(self.test_dir, "peer-home")
+        os.makedirs(self.peer_home, exist_ok=True)
+        self.proj = os.path.join(self.test_dir, "proj")
+        os.makedirs(self.proj, exist_ok=True)
+
+    def test_config_example_matches_default_config(self):
+        """config.example.json 必须与 peer.DEFAULT_CONFIG 键和默认值保持完全一致。"""
+        with open(os.path.join(REPO_DIR, "config.example.json"), encoding="utf-8") as f:
+            example = json.load(f)
+        self.assertEqual(example, peer.DEFAULT_CONFIG)
+
+    def test_route_image_count_phrases_and_exclusions(self):
+        """0.1.8 计数生图正则识别数量词生图，同时排除找出/挑出/审阅等只读说法。"""
+        cases = {
+            "出 5 张分镜图": "image",
+            "画几幅插画": "image",
+            "生成两张海报": "image",
+            "来 3 张头像": "image",
+            "找出 3 张图": "review",
+            "挑出 3 张图": "review",
+            "列出 3 张图": "review",
+            "审阅这 3 张分镜图": "review",
+            "不要修改图片，检查 2 张海报": "review",
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(peer.route_request("# 任务\n%s\n" % text)[0], expected)
+
+    def test_image_config_clamping_and_throttle_wait(self):
+        self.assertEqual(peer.image_concurrency({}), 1)
+        self.assertEqual(peer.image_concurrency({"image_concurrency": 0}), 1)
+        self.assertEqual(peer.image_concurrency({"image_concurrency": 99}), peer.IMAGE_CONCURRENCY_MAX)
+        self.assertEqual(peer.image_concurrency({"image_concurrency": "bad"}), 1)
+        self.assertEqual(peer.image_queue_timeout({"image_queue_timeout_seconds": 1}), 10.0)
+        with patch.object(peer, "TEST_MODE", False):
+            self.assertEqual(peer.image_launch_gap({"image_launch_gap_seconds": [1, 2]}), (5.0, 5.0))
+        with patch.object(peer, "TEST_MODE", True):
+            self.assertEqual(peer.image_launch_gap({"image_launch_gap_seconds": [0, 0]}), (0.0, 0.0))
+
+        throttle = os.path.join(self.peer_home, "image_throttle.json")
+        legacy = os.path.join(self.peer_home, "last_image_time.json")
+        now_ts = time.time()
+        with open(legacy, "w", encoding="utf-8") as f:
+            json.dump({"end_time": now_ts}, f)
+        with patch.object(peer, "IMAGE_THROTTLE_PATH", throttle), \
+             patch.object(peer, "IMAGE_COOLDOWN_PATH", legacy), \
+             patch.object(peer, "TEST_MODE", False):
+            wait_sec = peer.image_throttle_wait({"image_launch_gap_seconds": [10, 20]})
+            self.assertGreater(wait_sec, 5.0)
+            peer.image_throttle_record({"image_launch_gap_seconds": [10, 20]}, "RUN_T1", 0)
+            saved = peer.read_json(throttle)
+            self.assertEqual(saved["last_run_id"], "RUN_T1")
+            self.assertGreater(saved["next_allowed_ts"], saved["last_launch_ts"])
+
+    def test_publish_image_outputs_non_overwriting_and_boundaries(self):
+        """暂存发布：新文件原子发布、已有文件不覆盖、越界/.git/软链接/缺 manifest 均安全保留暂存。"""
+        extra_dir = os.path.join(self.test_dir, "extra_assets")
+        outside_dir = os.path.join(self.test_dir, "outside")
+        os.makedirs(extra_dir)
+        os.makedirs(outside_dir)
+        stage = os.path.join(self.proj, ".peer-review", "runs", "RUN_IMG", "work")
+        out_dir = os.path.join(stage, "out")
+        os.makedirs(out_dir)
+
+        # 1) 无 manifest 时不发布且保留暂存文件
+        with open(os.path.join(out_dir, "a.png"), "wb") as f:
+            f.write(b"PNG_A")
+        meta = {"root": self.proj, "exec_cwd": stage, "publish_dirs": [extra_dir]}
+        md, pub = peer.publish_image_outputs(meta)
+        self.assertEqual(pub, [])
+        self.assertIn("没有可用的 manifest.json", md)
+        self.assertTrue(os.path.exists(os.path.join(out_dir, "a.png")))
+
+        # 2) 合法发布 + 同名不覆盖 + extra_dir 允许 + 越界 / .git / symlink / 未列项拒绝
+        existing = os.path.join(self.proj, "images", "exists.png")
+        os.makedirs(os.path.dirname(existing))
+        with open(existing, "wb") as f:
+            f.write(b"OLD_KEEP")
+        with open(os.path.join(out_dir, "exists.png"), "wb") as f:
+            f.write(b"NEW_DO_NOT_OVERWRITE")
+        with open(os.path.join(out_dir, "b.png"), "wb") as f:
+            f.write(b"PNG_B")
+        with open(os.path.join(out_dir, "unlisted.png"), "wb") as f:
+            f.write(b"PNG_U")
+        secret_src = os.path.join(outside_dir, "secret.txt")
+        with open(secret_src, "wb") as f:
+            f.write(b"SECRET")
+        if hasattr(os, "symlink"):
+            os.symlink(secret_src, os.path.join(out_dir, "sym.png"))
+        manifest = {"files": [
+            {"file": "a.png", "target": "images/a.png"},
+            {"file": "b.png", "target": os.path.join(extra_dir, "b.png")},
+            {"file": "exists.png", "target": existing},
+            {"file": "a.png", "target": os.path.join(outside_dir, "escape.png")},
+            {"file": "a.png", "target": os.path.join(self.proj, ".git", "hooks", "a.png")},
+            {"file": "sym.png", "target": os.path.join(self.proj, "sym.png")},
+        ]}
+        with open(os.path.join(out_dir, "manifest.json"), "w", encoding="utf-8") as f:
+            json.dump(manifest, f)
+
+        md, pub = peer.publish_image_outputs(meta)
+        self.assertEqual(len(pub), 2)
+        with open(os.path.join(self.proj, "images", "a.png"), "rb") as f:
+            self.assertEqual(f.read(), b"PNG_A")
+        with open(os.path.join(extra_dir, "b.png"), "rb") as f:
+            self.assertEqual(f.read(), b"PNG_B")
+        with open(existing, "rb") as f:
+            self.assertEqual(f.read(), b"OLD_KEEP")
+        self.assertIn("没有覆盖", md)
+        self.assertIn("目标不在项目目录", md)
+        self.assertIn("未列入 manifest", md)
+        self.assertFalse(os.path.exists(os.path.join(outside_dir, "escape.png")))
+        self.assertFalse(os.path.exists(os.path.join(self.proj, ".git", "hooks", "a.png")))
+        self.assertFalse(os.path.exists(os.path.join(self.proj, "sym.png")))
+
+    @unittest.skipUnless(peer.fcntl, "需要 POSIX flock 支持")
+    def test_project_rw_lock_and_concurrent_image_slots(self):
+        """验证 project.rw 读写协调互斥，以及多槽位并发出图可同时占用不同槽位并排队。"""
+        rw_path = peer.project_rw_path(self.proj)
+        fd_sh1 = peer._flock_fd(rw_path, shared=True)
+        fd_sh2 = peer._flock_fd(rw_path, shared=True)
+        self.assertIsNotNone(fd_sh1)
+        self.assertIsNotNone(fd_sh2)
+        self.assertTrue(peer.project_rw_busy(self.proj, want_shared=False))
+        self.assertFalse(peer.project_rw_busy(self.proj, want_shared=True))
+        peer._close_fd(fd_sh1)
+        peer._close_fd(fd_sh2)
+
+        fd_ex = peer._flock_fd(rw_path, shared=False)
+        self.assertIsNotNone(fd_ex)
+        self.assertTrue(peer.project_rw_busy(self.proj, want_shared=True))
+        peer._close_fd(fd_ex)
+
+        # 2 路并发真实拉起两路短时子进程，核对两路同时占用了 slot 0 与 slot 1
+        cfg_path = os.path.join(self.peer_home, "config.json")
+        with open(cfg_path, "w", encoding="utf-8") as f:
+            json.dump(dict(peer.DEFAULT_CONFIG, image_concurrency=2, image_launch_gap_seconds=[0, 0]), f)
+
+        def make_img_run(rid):
+            rdir = os.path.join(self.proj, ".peer-review", "runs", rid)
+            work = os.path.join(rdir, "work")
+            os.makedirs(os.path.join(work, "out"), exist_ok=True)
+            script = (
+                "import json, os, time\n"
+                "time.sleep(0.6)\n"
+                "open('out/img.png', 'wb').write(b'PNG')\n"
+                "json.dump({'files': [{'file': 'img.png', 'target': '%s.png'}]}, open('out/manifest.json', 'w'))\n"
+                "open('%s', 'w').write(json.dumps({'type': 'item.completed', 'item': {'type': 'agent_message', 'text': 'ok'}}) + '\\n')\n"
+                "open('%s', 'w').write('done')\n"
+            ) % (os.path.join(self.proj, rid), os.path.join(rdir, "stdout.log"), os.path.join(rdir, "last_message.txt"))
+            meta = {
+                "run_id": rid, "agent": "codex", "kind": "image", "mode": "write",
+                "root": self.proj, "exec_cwd": work, "publish_dirs": [],
+                "args": [sys.executable, "-c", script], "timeout_minutes": 1,
+                "auth": {"category": "subscription", "desc": "test"},
+                "model_effort": {"model": "", "model_src": "", "effort": "high", "effort_src": "test", "provider": ""},
+            }
+            peer.write_json(os.path.join(rdir, "meta.json"), meta)
+            return rdir
+
+        r1 = make_img_run("20261201-000001-codex-image-1")
+        r2 = make_img_run("20261201-000001-codex-image-2")
+        import threading
+        saved = {getattr(signal, n): signal.getsignal(getattr(signal, n))
+                 for n in ("SIGTERM", "SIGINT", "SIGHUP") if getattr(signal, n, None) is not None}
+        try:
+            with patch.object(peer, "PEER_HOME", self.peer_home), \
+                 patch.object(peer, "CONFIG_PATH", cfg_path), \
+                 patch.object(peer, "STOP_LOCK_PATH", os.path.join(self.peer_home, "STOP")), \
+                 patch.object(peer, "STOP_CODEX_PATH", os.path.join(self.peer_home, "STOP-codex")), \
+                 patch.object(peer, "STOP_CLAUDE_PATH", os.path.join(self.peer_home, "STOP-claude")), \
+                 patch.object(peer, "IMAGE_LOCK_PATH", os.path.join(self.peer_home, "image.lock")), \
+                 patch.object(peer, "IMAGE_COOLDOWN_PATH", os.path.join(self.peer_home, "last_image_time.json")), \
+                 patch.object(peer, "IMAGE_THROTTLE_PATH", os.path.join(self.peer_home, "image_throttle.json")), \
+                 patch.object(peer, "LAUNCH_GATE_PATH", os.path.join(self.peer_home, "launch.gate")), \
+                 patch.object(peer, "GLOBAL_LOG", os.path.join(self.peer_home, "calls.jsonl")), \
+                 patch.object(peer, "TEST_MODE", True):
+                t1 = threading.Thread(target=peer.cmd_run, args=(r1,))
+                t2 = threading.Thread(target=peer.cmd_run, args=(r2,))
+                t1.start(); t2.start()
+                t1.join(15); t2.join(15)
+        finally:
+            for sig, handler in saved.items():
+                signal.signal(sig, handler)
+
+        st1 = peer.read_json(os.path.join(r1, "status.json"))
+        st2 = peer.read_json(os.path.join(r2, "status.json"))
+        self.assertEqual({st1.get("slot"), st2.get("slot")}, {0, 1})
+        self.assertTrue(os.path.exists(os.path.join(self.proj, "20261201-000001-codex-image-1.png")))
+        self.assertTrue(os.path.exists(os.path.join(self.proj, "20261201-000001-codex-image-2.png")))
+
+    def test_cmd_wait_multiple_run_ids_and_exit_codes(self):
+        """验证 peer wait 支持一次传多个运行编号及汇总退出码优先级（11 > 10 > 12 > 0）。"""
+        runs = os.path.join(self.proj, ".peer-review", "runs")
+        rid_ok1 = "20261201-000001-codex-image"
+        rid_ok2 = "20261201-000002-codex-image"
+        rid_fail = "20261201-000003-codex-image"
+        rid_unk = "20261201-000004-codex-image"
+        rid_active = "20261201-000005-codex-image"
+        for rid, st_obj in (
+            (rid_ok1, {"state": "completed"}),
+            (rid_ok2, {"state": "completed"}),
+            (rid_fail, {"state": "failed"}),
+            (rid_unk, {"state": "unknown"}),
+            (rid_active, {"state": "waiting_slot", "pid": os.getpid()}),
+        ):
+            rdir = os.path.join(runs, rid)
+            os.makedirs(rdir, exist_ok=True)
+            peer.write_json(os.path.join(rdir, "status.json"), st_obj)
+            if st_obj["state"] in ("completed", "failed"):
+                with open(os.path.join(rdir, "response.md"), "w", encoding="utf-8") as f:
+                    f.write("# ok\n")
+
+        def run_wait(ids):
+            class A:
+                cwd = self.proj
+                run_id = ids
+                timeout = 10
+            out = StringIO()
+            with redirect_stdout(out), patch.object(peer.time, "sleep"):
+                with self.assertRaises(SystemExit) as cm:
+                    peer.cmd_wait(A)
+            return cm.exception.code, out.getvalue()
+
+        code, out = run_wait([rid_ok1, rid_ok2])
+        self.assertEqual(code, 0)
+        self.assertIn("汇总", out)
+
+        code, out = run_wait([rid_ok1, rid_fail])
+        self.assertEqual(code, 12)
+
+        code, out = run_wait([rid_ok1, rid_fail, rid_unk])
+        self.assertEqual(code, 11)
+
+        with patch.object(peer.time, "time", side_effect=[0.0, 0.0, 20.0]):
+            code, out = run_wait([rid_ok1, rid_active])
+        self.assertEqual(code, 10)
+        self.assertIn("peer wait " + rid_active, out)
+        self.assertNotIn("peer wait " + rid_ok1, out)
+
+    def test_image_500k_token_soft_warning_does_not_trigger_stop(self):
+        """单次生图输入超过 50 万 Tokens 只在 response.md 给出预警，不失败、不写 STOP。"""
+        rdir = os.path.join(self.proj, ".peer-review", "runs", "RUN_500K")
+        work = os.path.join(rdir, "work")
+        os.makedirs(os.path.join(work, "out"), exist_ok=True)
+        script = (
+            "import json\n"
+            "open('last_message.txt', 'w').write('ok')\n"
+            "open('stdout.log', 'w').write("
+            "json.dumps({'type': 'turn.completed', 'usage': {'input_tokens': 550000, 'cached_input_tokens': 400000, 'output_tokens': 100}}) + '\\n')\n"
+        )
+        # last_message.txt / stdout.log 放在 rdir（cmd_run 从 rdir 读取）
+        script = script.replace("'last_message.txt'", repr(os.path.join(rdir, "last_message.txt")))
+        script = script.replace("'stdout.log'", repr(os.path.join(rdir, "stdout.log")))
+        meta = {
+            "run_id": "RUN_500K", "agent": "codex", "kind": "image", "mode": "write",
+            "root": self.proj, "exec_cwd": work, "publish_dirs": [],
+            "args": [sys.executable, "-c", script], "timeout_minutes": 1,
+            "auth": {"category": "subscription", "desc": "test"},
+            "model_effort": {"model": "", "model_src": "", "effort": "high", "effort_src": "test", "provider": ""},
+        }
+        peer.write_json(os.path.join(rdir, "meta.json"), meta)
+        cfg_path = os.path.join(self.peer_home, "config.json")
+        with open(cfg_path, "w", encoding="utf-8") as f:
+            json.dump(dict(peer.DEFAULT_CONFIG, image_concurrency=1, image_launch_gap_seconds=[0, 0]), f)
+        saved = {getattr(signal, n): signal.getsignal(getattr(signal, n))
+                 for n in ("SIGTERM", "SIGINT", "SIGHUP") if getattr(signal, n, None) is not None}
+        try:
+            with patch.object(peer, "PEER_HOME", self.peer_home), \
+                 patch.object(peer, "CONFIG_PATH", cfg_path), \
+                 patch.object(peer, "STOP_LOCK_PATH", os.path.join(self.peer_home, "STOP")), \
+                 patch.object(peer, "STOP_CODEX_PATH", os.path.join(self.peer_home, "STOP-codex")), \
+                 patch.object(peer, "STOP_CLAUDE_PATH", os.path.join(self.peer_home, "STOP-claude")), \
+                 patch.object(peer, "IMAGE_LOCK_PATH", os.path.join(self.peer_home, "image.lock")), \
+                 patch.object(peer, "IMAGE_COOLDOWN_PATH", os.path.join(self.peer_home, "last_image_time.json")), \
+                 patch.object(peer, "IMAGE_THROTTLE_PATH", os.path.join(self.peer_home, "image_throttle.json")), \
+                 patch.object(peer, "LAUNCH_GATE_PATH", os.path.join(self.peer_home, "launch.gate")), \
+                 patch.object(peer, "GLOBAL_LOG", os.path.join(self.peer_home, "calls.jsonl")), \
+                 patch.object(peer, "TEST_MODE", True):
+                peer.cmd_run(rdir)
+        finally:
+            for sig, handler in saved.items():
+                signal.signal(sig, handler)
+
+        st = peer.read_json(os.path.join(rdir, "status.json"))
+        self.assertEqual(st["state"], "completed")
+        self.assertFalse(st["circuit_breaker"])
+        self.assertFalse(os.path.exists(os.path.join(self.peer_home, "STOP-codex")))
+        with open(os.path.join(rdir, "response.md"), encoding="utf-8") as f:
+            self.assertIn("超出 50 万预警线", f.read())
+
 
 if __name__ == "__main__":
     unittest.main()

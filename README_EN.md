@@ -10,7 +10,7 @@ Ask another model to check your code from your current session and bring the fin
 
 Local official CLIs · Existing subscriptions supported · Read-only reviews · Silent billing lock · Fatal ban circuit breaker · Python stdlib only
 
-> 🧪 **0.1.6 public preview**: PeerAgent is in its trial phase, and feedback is welcome. Report problems or suggestions in [GitHub Issues](https://github.com/puck-muling/peer-agent/issues).
+> 🧪 **0.1.8 public preview**: PeerAgent is in its trial phase, and feedback is welcome. Report problems or suggestions in [GitHub Issues](https://github.com/puck-muling/peer-agent/issues).
 
 [Install and try it](#install-and-try-it) · [Ecosystem positioning & comparison](#ecosystem-positioning--comparison) · [Usage examples](#usage-examples) · [Costs and permission boundaries](#costs-and-permission-boundaries) · [Troubleshooting and network FAQ](#troubleshooting-and-network-faq)
 
@@ -247,7 +247,7 @@ This assumes the first freeze of that document; use the filename printed by the 
 | `peer doctor` | `[--approve]`: inspect environment and safety locks (CLI status, login consistency, and STOP circuit breaker); explicitly approving records currently recognized login categories as the new baseline |
 | `peer ask <codex\|claude> <kind>` | `--request <file> --cwd <dir>`; `kind`: `review` / `plan` / `advice` / `exec` / `image`; `image` is Codex-only |
 | Optional call arguments | `--quote <text>`, `--model <model>`, `--effort <effort>`, `--service-tier <tier>`, `--add-dir <dir>`, `--caller <name>`, `--foreground`, `--web` / `--no-web` (allow / block WebSearch / WebFetch for this read-only Claude call; allowed by default); write types require `--quote` |
-| `peer wait <run_id>` | `--cwd <dir> [--timeout <seconds>]`: wait for the original run and show the report |
+| `peer wait <run_id...>` | `--cwd <dir> [--timeout <seconds>]`: wait for one or more original runs and show reports + summary |
 | `peer status [run_id]` | `--cwd <dir>`: inspect a run or the latest 10 runs |
 | `peer freeze <plan>` | `--cwd <dir> [--quote <text>] [--review-receipt <dir>]`: save a frozen copy and fingerprint |
 | `peer verify <frozen>` | Compare the frozen copy with its recorded SHA-256 |
@@ -265,7 +265,7 @@ This assumes the first freeze of that document; use the filename printed by the 
 | Read-only tasks | Sets Codex's `read-only` sandbox; restricts Claude tools and Bash sandbox permissions, with WebSearch / WebFetch allowed by default for research (turn off with `claude_read_web: false` or `--no-web`); requests read-only behavior in the prompt | Depends on the target CLI and system sandbox. PeerAgent still writes task files and logs; the machine is not entirely write-free |
 | Write authorization | Requires a nonempty quote for `exec` / `image` and uses write settings | A quote does not mean the program understands its scope; people and the executor must check it |
 | Write sandbox | Codex uses the `workspace-write` sandbox; Claude's Bash is sandboxed by default (writes only to the project, `--add-dir` directories and `$TMPDIR`, no network), and Edit / Write are auto-approved only inside the project and `--add-dir` directories | Tasks that need network access (e.g. installing dependencies) or writes outside the project fail; set `claude_exec_sandbox: false` to run without the sandbox after weighing the risk |
-| Pre-run snapshot | Copies eligible text content, records file information, and compares afterward | Skips some directories and suspected secrets; size, binary, and total-copy limits apply. Not a full backup or automatic rollback |
+| Pre-run snapshot & image isolation | `exec` copies eligible text content and compares afterward; `image` writes to a per-run staging directory and publishes non-overwriting outputs via `manifest.json` | Skips some directories and suspected secrets; size, binary, and total-copy limits apply. Not a full backup or automatic rollback |
 | Recursion marker | Inherited `PEER_DEPTH` causes nested `peer ask` calls to exit with code 2 | Covers this entry point with its marker intact, not every possible agent loop |
 | STOP circuit breaker (`STOP`) | Blocks later calls on a channel after detecting fatal ban or region errors; managed via `peer doctor` and manual killswitch / reset | Depends on error matching and cannot guarantee account protection. Investigate manually; AI agents are strictly forbidden from removing STOP files |
 | Independent-review instructions | Ask reviewers to inspect source, requirements, and diffs before judging claims | Do not guarantee correctness, independence, or consensus |
@@ -379,7 +379,13 @@ Default config: `~/.peer-review/config.json`. Use `PEER_CONFIG` for another path
   "codex_disable_apps": false,
   "claude_read_web": true,
   "child_env": {},
-  "claude_exec_sandbox": true
+  "claude_exec_sandbox": true,
+  "image_concurrency": 1,
+  "image_queue_timeout_seconds": 1200,
+  "image_launch_gap_seconds": [
+    10,
+    20
+  ]
 }
 ```
 
@@ -398,6 +404,9 @@ Default config: `~/.peer-review/config.json`. Use `PEER_CONFIG` for another path
 | `claude_read_web` | Whether read-only Claude calls get WebSearch / WebFetch; default `true`. ⚠️ When reviewing external or untrusted code, or projects containing secrets, prompt injection in the reviewed material could use web tools to send out what the model has read; set it to `false` if you do not need web access, or pass `peer ask --no-web` per call. `peer doctor` shows the current setting |
 | `child_env` | Extra environment variables for the Claude / Codex child processes, e.g. `{"HTTPS_PROXY": "http://127.0.0.1:7890"}`. peer runs the CLI binaries directly, bypassing shell functions or aliases, and apps launched from the desktop may not inherit terminal proxies. Billing-related variables (`ANTHROPIC_*`, `OPENAI_API_KEY`, ...) are refused. `peer doctor` shows names only |
 | `claude_exec_sandbox` | Whether Claude's Bash runs in the sandbox for write calls; default `true` (writes only to the project, `--add-dir` directories and `$TMPDIR`, no network — same as Codex). `false` runs without the sandbox, and `peer doctor` warns about it |
+| `image_concurrency` | Concurrent Codex image slots (`1–3`, default `1`); multiple `image` runs can run concurrently on the same project while staying mutually exclusive with `exec` via `project.rw` |
+| `image_queue_timeout_seconds` | Maximum seconds an image run waits for a slot (default `1200`, minimum `10`); timeouts fail without auto-retrying |
+| `image_launch_gap_seconds` | Global randomized delay `[min, max]` in seconds between any two image launches (default `[10, 20]`, 5s floor outside test mode) |
 
 To fix effort at high while retaining model inheritance, merge this fragment:
 
@@ -423,7 +432,7 @@ If intentionally switching to an official API login, complete and confirm it in 
 
 | Component | Path and description |
 | :--- | :--- |
-| Core coordinator | [`bin/peer`](./bin/peer), currently 2,541 lines, Python standard library only, no persistent daemon |
+| Core coordinator | [`bin/peer`](./bin/peer), currently 2,875 lines, Python standard library only, no persistent daemon |
 | CLI adaptation skills | [`skills/`](./skills/), for Claude Code, Codex, and Antigravity; not official vendor products |
 | Task templates | [`templates/`](./templates/), 5 files: `review.md`, `plan.md`, `advice.md`, `exec.md`, `image.md` |
 | Installer | [`install.sh`](./install.sh), file copies by default; symlinks are opt-in |

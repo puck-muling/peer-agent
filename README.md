@@ -10,7 +10,7 @@
 
 使用本机官方 CLI · 支持已有订阅登录 · 审阅任务只读 · 防静默扣费锁 · 封号熔断保护 · 核心无需 Python 第三方包
 
-> 🧪 **0.1.6 公开试用版**：目前处于试用阶段，欢迎反馈。遇到问题或有建议，请到 [GitHub Issues](https://github.com/puck-muling/peer-agent/issues) 留言。
+> 🧪 **0.1.8 公开试用版**：目前处于试用阶段，欢迎反馈。遇到问题或有建议，请到 [GitHub Issues](https://github.com/puck-muling/peer-agent/issues) 留言。
 
 [安装与初次体验](#安装与初次体验) · [生态定位与同类对比](#生态定位与同类对比) · [使用示例](#使用示例) · [费用与权限边界](#费用与权限边界) · [常见问题与网络排障](#常见问题与网络排障)
 
@@ -247,7 +247,7 @@ peer since-freeze ./方案-v2_冻结v001.md
 | `peer doctor` | `[--approve]`：环境诊断与安全锁自检（巡检 CLI、登录一致性与 STOP 熔断锁）；显式 `--approve` 时记录当前可识别的登录类别为新基线 |
 | `peer ask <codex\|claude> <kind>` | `--request <文件> --cwd <目录>`；`kind` 为 `review` / `plan` / `advice` / `exec` / `image`，其中 `image` 仅 Codex 支持 |
 | 调用可选参数 | `--quote <原话>`、`--model <模型>`、`--effort <强度>`、`--service-tier <层级>`、`--add-dir <目录>`、`--caller <名称>`、`--foreground`、`--web` / `--no-web`（只读调用 Claude 时本次开放 / 关闭 WebSearch / WebFetch，默认开放）；可写类型必须有 `--quote` |
-| `peer wait <运行编号>` | `--cwd <目录> [--timeout <秒>]`：等待原任务并显示报告 |
+| `peer wait <运行编号...>` | `--cwd <目录> [--timeout <秒>]`：等待一个或多个原任务并显示报告与汇总 |
 | `peer status [运行编号]` | `--cwd <目录>`：查看某次任务或最近 10 次任务 |
 | `peer freeze <方案文档>` | `--cwd <目录> [--quote <原话>] [--review-receipt <目录>]`：保存冻结副本与指纹 |
 | `peer verify <冻结版文件>` | 比较冻结副本与记录的 SHA-256 |
@@ -265,7 +265,7 @@ peer since-freeze ./方案-v2_冻结v001.md
 | 只读任务 | 给 Codex 设置 `read-only` 沙箱；给 Claude 限制工具和 Bash 沙箱权限，默认开放 WebSearch / WebFetch 便于查资料（可用 `claude_read_web: false` 或 `--no-web` 关闭），并在任务说明中要求只读 | 依赖目标 CLI 与系统沙箱实现；PeerAgent 仍会写入任务、日志等过程文件，不代表整台机器不写文件 |
 | 可写授权 | `exec` / `image` 要求非空授权引文，使用可写配置 | 引文存在不等于程序理解了授权；实施范围仍需人和执行方核对 |
 | 可写沙箱 | Codex 用 `workspace-write` 沙箱；Claude 的 Bash 默认进沙箱（只能写项目、`--add-dir` 目录和 `$TMPDIR`，不能联网），Edit / Write 只自动放行项目和 `--add-dir` 目录内的改动 | 需要联网（如安装依赖）或写项目外的任务会失败；确认风险后可设 `claude_exec_sandbox: false` 恢复不加沙箱 |
-| 改前快照 | 保存可复制的文本内容并记录文件信息，改后对比 | 跳过部分目录和疑似敏感内容；大文件、二进制与总量等有限制，不是完整备份或自动回滚 |
+| 改前快照与生图隔离 | `exec` 保存可复制的文本内容并在改后对比；`image` 将生成文件写入本次独立暂存目录，结束后按 `manifest.json` 无覆盖发布 | 跳过部分目录和疑似敏感内容；大文件、二进制与总量等有限制，不是完整备份或自动回滚 |
 | 防递归标记 | 子进程继承 `PEER_DEPTH` 后，嵌套 `peer ask` 被拒绝，退出码 2 | 只覆盖经过该入口且保留标记的调用，不能阻止所有可能的模型循环 |
 | STOP 熔断锁 (`STOP`) | 检测到特定封禁或地区错误后，写入停机锁文件阻止该渠道后续调用；配套工具为 `peer doctor` 诊断与手动急停/复位 | 依赖错误匹配，不能保证避免封号；需人工排查，严禁 Agent 自动删除 STOP 文件 |
 | 独立审阅要求 | 提示审阅者先查源码、需求和 diff，再判断主张 | 不保证模型意见正确、互不影响或必然达成共识 |
@@ -379,7 +379,13 @@ CLI 安装包下载与模型服务访问是两条链路。安装成功不代表�
   "codex_disable_apps": false,
   "claude_read_web": true,
   "child_env": {},
-  "claude_exec_sandbox": true
+  "claude_exec_sandbox": true,
+  "image_concurrency": 1,
+  "image_queue_timeout_seconds": 1200,
+  "image_launch_gap_seconds": [
+    10,
+    20
+  ]
 }
 ```
 
@@ -398,6 +404,9 @@ CLI 安装包下载与模型服务访问是两条链路。安装成功不代表�
 | `claude_read_web` | 只读调用是否给 Claude 开放 WebSearch / WebFetch；默认 `true`。⚠️ 审阅外部或不可信代码、项目里有密钥时，被审内容里的提示注入可能诱导模型借联网工具外传读到的内容；不需要联网时建议设为 `false`，或按次加 `peer ask --no-web`。`peer doctor` 会显示当前状态 |
 | `child_env` | 附加给 Claude / Codex 子进程的环境变量，如 `{"HTTPS_PROXY": "http://127.0.0.1:7890"}`。peer 直接调用 CLI 程序，不经过 shell 里的同名函数或别名，从桌面 App 发起时也未必继承终端代理；计费相关变量（`ANTHROPIC_*`、`OPENAI_API_KEY` 等）不接受。`peer doctor` 只显示变量名 |
 | `claude_exec_sandbox` | 可写调用时 Claude 的 Bash 是否进沙箱；默认 `true`（只能写项目、`--add-dir` 目录和 `$TMPDIR`，不能联网，与 Codex 一致）。设为 `false` 恢复不加沙箱，`peer doctor` 会给出提醒 |
+| `image_concurrency` | Codex 出图同时运行的并发槽位数（`1–3`，默认 `1`）；同项目多个 `image` 可并行，且通过 `project.rw` 与 `exec` 互斥 |
+| `image_queue_timeout_seconds` | 出图任务排队等待槽位的最长时间（秒，默认 `1200`，最小 `10`），超时记为失败且不自动重发 |
+| `image_launch_gap_seconds` | 任意两次出图启动之间的全局随机间隔（秒，默认 `[10, 20]`，非测试模式底线 `5` 秒） |
 
 如果只想固定高强度、继续跟随模型设置，可合并下面的配置片段：
 
@@ -423,7 +432,7 @@ CLI 安装包下载与模型服务访问是两条链路。安装成功不代表�
 
 | 组成 | 路径与说明 |
 | :--- | :--- |
-| 核心调度器 | [`bin/peer`](./bin/peer)，当前版本 2,541 行，仅用 Python 标准库，无常驻守护进程 |
+| 核心调度器 | [`bin/peer`](./bin/peer)，当前版本 2,875 行，仅用 Python 标准库，无常驻守护进程 |
 | CLI 适配技能 | [`skills/`](./skills/)，适配 Claude Code、Codex 与 Antigravity，非这些厂商官方出品 |
 | 任务模板 | [`templates/`](./templates/)，共 5 份：`review.md`、`plan.md`、`advice.md`、`exec.md`、`image.md` |
 | 安装器 | [`install.sh`](./install.sh)，默认文件复制，可显式选择软链接 |
