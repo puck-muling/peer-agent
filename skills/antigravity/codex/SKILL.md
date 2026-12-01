@@ -35,7 +35,7 @@ peer route --request <任务说明路径>
 - 判为 review 但用户其实要修改（route 会提示“已按只读处理”）时，不要自行升级为 exec：告诉用户以 `/codex exec ...` 开头重新下达，并去掉相冲突的只读或禁止修改要求。
 - **拿不准时默认按只读处理**。
 - “写方案文档”不需要可写模式：Codex 用文字给出方案，由你保存。
-- **批量生图门禁**：若用户要求批量生成图片（>3张），必须先在对话中汇报预计张数和预估用量，经用户确认后再逐张串行发起调用。
+- **批量生图**：peer 0.1.7 起支持多路并发出图（并发数、启动间隔由 peer 统一控制，Agent 不自行等待或错开）。Codex 出图额度充足，用户已要求出图的批量任务不必再逐张请示；按第 3 节“批量出图”提交，每张图只提交一次。
 - 涉及**删除文件、修改系统权限、对外发布、新增付费**等高危操作，须在执行前获得用户明确确认。
 
 ## 2. 准备任务说明
@@ -96,17 +96,19 @@ peer wait <运行编号> --cwd <项目目录>
 
 模型、强度与服务层级：
 
-- 用户没指定时**不要加参数**，peer 会自动使用 `config.json` 的设置（默认 Codex 强度 high，模型和服务层级留空时跟随 Codex 自己的设置）。用户明确指定强度时按其指定加参数。
+- 推理强度默认显式加 `--effort high`。未指定模型和服务层级时沿用现有配置。
 - 速度：peer 只支持 `default`（正常）和 `flex`（弹性）两种服务层级，不支持 fast / priority 等加速模式。用户写了“正常”“正常速度”或“标准速度”作为速度要求（通常在任务开头或结尾，如 `/codex 正常 审一下 README`）时，本次加 `--service-tier default`；用户要求快速 / fast 时，说明 peer 不支持加速模式，按正常模式调用。只对这一次生效。这几个字明显是任务内容（如“检查接口是否正常”）时不加，拿不准先问用户。
-- 用户指定了（例如“用 opus”“最高强度”“低强度看一下”），加 `--model <模型>` 和/或 `--effort <强度>`。强度对应：
+- 用户指定了（例如“最高强度”“低强度看一下”），加 `--model <模型>` 和/或 `--effort <强度>`。强度对应：
 
 | 用户说 | Codex | Claude |
 |---|---|---|
 | 低 | low | low |
 | 中 | medium | medium |
 | 高 | high | high |
-| 很高、极高 | xhigh | xhigh |
-| 最高 | xhigh | max |
+| 超高 | xhigh | xhigh |
+| 最高 | 先核对目标模型是否支持 max | max |
+
+目标不支持 max 时先说明实际可用上限。
 
 规则：
 
@@ -115,7 +117,46 @@ peer wait <运行编号> --cwd <项目目录>
 - 失败、超时、状态未知、登录方式不一致：如实告诉用户，**不要自动重试**，由用户决定。
 - 若提示触发安全熔断停机锁（退出码 3 或 STOP 提示）：只如实向用户汇报，**严禁 Agent 自动删除 STOP 锁文件或尝试绕过**，必须由用户本人人工排查确认安全后手动删除恢复。
 - 如果刚启动就变成“状态未知”：可用 `peer status`／`peer wait <运行编号>` 查看本地状态并检查记录目录，但本地“未知”或进程结束都不能证明原请求未被 Codex 受理；确认未受理后告诉用户，用户同意才加 `--foreground` 重新发起，否则不重发。
-- 一个项目同一时间只能有一个可写调用。
+- 同一项目的修改执行（exec）同一时间只能有一个，且与出图（image）互斥：出图在跑时 exec 会被拒（退出码 4），反之亦然；多个 image 可并发（上限见 `peer doctor`），出图先写到暂存目录，结束后按 manifest 无覆盖发布，目标已存在同名文件时不会覆盖。
+
+### 批量出图（一次要出多张图时）
+
+不要逐张 ask 再 wait。每张图一份请求文件，收齐后一次等待：
+
+1. 用文件写入工具逐张新建请求文件（`<项目目录>/.peer-review/requests/<YYYYMMDD-HHMMSS>-<序号>-codex.md`）：每份的 `# 任务` 都逐字照抄同一份用户原话（原话里要明确写“出图 / 生成图片”，不要含“验收、检查、看看”等审阅类词，否则 `peer route` 会判成 review 而不受理）；`## 目标` 写清这一份只出哪一张图和它的目标绝对路径（含文件名）。目标已有同名文件时 peer 不会覆盖，重画请用新版本号。
+   - `peer route`（0.1.8 起）认连写的“出图 / 生成图片 / 生图 / 画一张 / 做一张 / 出海报 / 做立绘”，也认“出 / 画 / 做 / 生成 / 来 + 数量 + 张或幅 + 12 字内的图、插画、海报、立绘、照片、头像、封面、壁纸”（如“出 5 张分镜图”）；“找出 / 挑出 / 列出 3 张图”不算。含审阅词或“不要改……”时一律判 review。判定不是 image 时不要自己改类型或改写 `# 任务`，向用户说明，请用户换个说法再发。
+2. 运行下面的命令（把括号里换成各请求文件路径，每个路径单引号括起）。它先对全部文件做 route 判定（本地判断，不调用 Codex），全部为 image 才依次 ask（不等待），收齐运行编号后一次 `peer wait`：
+
+```bash
+REQ_FILES=('__REQ_FILE_1__' '__REQ_FILE_2__')
+PEER_BIN=$(command -v peer || echo "$HOME/.peer-review/bin/peer")
+PEER_HOME="${PEER_HOME:-$HOME/.peer-review}"
+if [ -f "$PEER_HOME/STOP" ] || [ -f "$PEER_HOME/STOP-codex" ]; then echo "【熔断中】存在 STOP 锁，未提交任何任务，请用户人工排查" >&2; exit 3; fi
+# 第一轮：全部判定，任何一份不是 image 就一张都不提交
+QUOTES=()
+for REQ_FILE in "${REQ_FILES[@]}"; do
+  [ -f "$REQ_FILE" ] || { echo "请求文件不存在：$REQ_FILE；未提交任何任务" >&2; exit 5; }
+  PARSED=$("$PEER_BIN" route --request "$REQ_FILE") || exit $?
+  KIND=$(python3 -c "import json,sys;print(json.loads(sys.argv[1])['kind'])" "$PARSED")
+  [ "$KIND" = "image" ] || { echo "$REQ_FILE 判定为 $KIND，不是 image；未提交任何任务" >&2; exit 6; }
+  QUOTES+=("$(python3 -c "import json,sys;print(json.loads(sys.argv[1])['quote'])" "$PARSED")")
+done
+# 第二轮：逐张 ask，每张只提交一次
+RUN_IDS=()
+for i in "${!REQ_FILES[@]}"; do
+  REQ_FILE="${REQ_FILES[$i]}"; QUOTE="${QUOTES[$i]}"
+  OUT=$("$PEER_BIN" ask codex image --request "$REQ_FILE" --cwd "$PWD" --quote "$QUOTE" --effort high) || { echo "$OUT"; break; }
+  echo "$OUT"
+  RUN_IDS+=("$(echo "$OUT" | grep '运行编号：' | head -1 | sed 's/.*运行编号：//' | tr -d ' ')")
+done
+[ ${#RUN_IDS[@]} -gt 0 ] || exit 5
+"$PEER_BIN" wait "${RUN_IDS[@]}" --cwd "$PWD" --timeout 540
+```
+
+3. 退出码 10 表示还有任务在运行或排队：只对汇总里未结束的编号再次 `peer wait`，**绝对不要重新 ask**。某张失败或状态未知时只汇报，不自动重发、不换账号。
+4. 遇到 STOP 熔断（退出码 3）只如实汇报，严禁自行删除 STOP 锁。
+5. 结果里“单次生图输入消耗达 N 万 Tokens（超出 50 万预警线）”只是提示，不写 STOP、不中断任务；常态每张约 15–40 万（大部分是缓存），低于 50 万不提示。出现时照实转述，不要当成熔断，也不要因此重发。
+6. 要证明两路同时在跑，看各运行目录 `status.json` 的 `slot`、`child_started`、`child_ended`。做进程采样时只数命令行含 codex 且含 ` exec --sandbox ` 的进程、排除 `exec-server`（ChatGPT 桌面版常驻）、父进程也匹配的只算一路（node 包装 + 原生子进程）；不要用 `grep -v peer` 排除，Codex 的提示词参数里本身含 peer 字样。
 
 ## 4. 核实与汇报
 
@@ -124,7 +165,7 @@ peer wait <运行编号> --cwd <项目目录>
 - **plan**：把方案整理进方案文档（见第 5 节），汇报要点和文档路径。
 - **review / advice**：逐条核实，到文件里确认每个问题是否真实存在，标注“已确认 / 存疑 / 不成立（理由）”，不要原样转述未经核实的内容。按严重程度排序汇报。
 - **exec**：汇报改了哪些文件（`response.md` 里的改动清单）；需要时运行测试验证；指出与任务不符的地方。
-- **image**：列出生成的图片路径，打开给用户看；注明与要求不符的地方。
+- **image**：列出 `## 发布结果` 里的已发布路径，打开给用户看；注明与要求不符的地方。同名未覆盖或缺 manifest 的，图留在暂存目录，如实告诉用户，不自动重发。
 
 每次汇报的第一行写：`Codex · <类型> · <只读/可写> · <状态> · 模型 <模型> · 强度 <强度> · 模式 <服务层级> · 今天第 N 次调用`，第二行写：`本次用量：<照抄 response.md 里的“本次用量”>`。模型、强度、服务层级和用量都照抄 `response.md` 开头的写法（包括括号里的来源，例如“跟随 Codex 设置”“固定设置”“本次指定”）；服务层级把英文换成中文：default 写“正常”（例如 `模式 正常（跟随 Codex 设置）`）、flex 写“弹性”。服务提供方不是“官方”时也要写出来。
 `response.md` 里有 ⚠️ 提醒（比如实际模型不是官方模型、有权限请求被拒）时，要转告用户。

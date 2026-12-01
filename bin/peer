@@ -11,13 +11,14 @@
   peer ask <codex|claude> <类型> --request 文件 --cwd 项目目录 [--quote 用户原话] [--add-dir 目录 ...]
            [--model 模型] [--effort 强度] [--foreground] [--web | --no-web]
       类型：plan 出方案 | review 审阅 | advice 结论与建议 | exec 修改执行 | image 生成图片（仅 codex）
-      plan/review/advice 为只读；exec/image 为可写，必须带 --quote（用户授权原话），调用前自动快照。
+      plan/review/advice 为只读；exec/image 为可写，必须带 --quote（用户授权原话）。exec 调用前自动快照。
+      image 写入本次运行的暂存目录，结束后按 manifest 无覆盖发布到目标路径；并发路数见 config.json 的 image_concurrency。
       默认在后台启动调用，立刻返回运行编号；--foreground 则在前台等到结束。不会自动重试。
       --web / --no-web：只读调用 Claude 时本次开放 / 关闭 WebSearch / WebFetch（默认开放，跟随 config.json 的 claude_read_web）。
       模型和强度：本次指定（--model/--effort）> config.json 固定 > 跟随 Codex / Claude 自己的设置 > 程序默认。
 
-  peer wait <运行编号> --cwd 项目目录 [--timeout 秒]
-      等待调用结束并打印结果。超时只代表“还在跑”，请再次 wait，不要重新 ask。
+  peer wait <运行编号> [<运行编号> ...] --cwd 项目目录 [--timeout 秒]
+      等待调用结束并打印结果；可一次传多个编号同时等待（批量出图）。超时只代表“还在跑”，请再次 wait，不要重新 ask。
 
   peer status [运行编号] --cwd 项目目录
       查看某次或最近 10 次调用的状态。
@@ -58,7 +59,7 @@ import threading
 import time
 
 # ---------------------------------------------------------------- 基本设置
-VERSION = "0.1.6"
+VERSION = "0.1.8"
 HOME = os.path.expanduser("~")
 # 用 realpath 解析软链接安装（~/.local/bin/peer -> 仓库），才能找到仓库内 templates/
 REPO_DIR = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
@@ -78,8 +79,16 @@ TEST_MODE = os.environ.get("PEER_TEST_MODE") == "1"
 STOP_LOCK_PATH = os.path.join(PEER_HOME, "STOP")
 STOP_CODEX_PATH = os.path.join(PEER_HOME, "STOP-codex")
 STOP_CLAUDE_PATH = os.path.join(PEER_HOME, "STOP-claude")
+# 0.1.6 及以前的单路冷却记录：0.1.7 起只读（首次节流时参考一次），不再写入
 IMAGE_COOLDOWN_PATH = os.path.join(PEER_HOME, "last_image_time.json")
+# 出图槽位：0 号槽沿用旧版的 image.lock（新旧版本混跑时 0 号槽仍互斥），1 号起为 image.lock.1、image.lock.2……
 IMAGE_LOCK_PATH = os.path.join(PEER_HOME, "image.lock")
+# 全局出图启动节流状态：只在持有启动闸门时读写
+IMAGE_THROTTLE_PATH = os.path.join(PEER_HOME, "image_throttle.json")
+# 启动闸门：“最后检查 STOP + 节流 + 拉起子进程”与“写入 STOP”共用的短时全局互斥
+LAUNCH_GATE_PATH = os.path.join(PEER_HOME, "launch.gate")
+IMAGE_CONCURRENCY_MAX = 3
+IMAGE_GAP_FLOOR = 5.0  # 启动间隔下限（秒），配置写得再小也不低于它（测试模式除外）
 
 FATAL_BANNED_PATTERNS = [
     r"account[_\s]+(is\s+|has\s+been\s+)?deactivated",
@@ -112,6 +121,7 @@ KINDS = {
 MODE_CN = {"read": "只读", "write": "可写"}
 STATE_CN = {
     "queued": "排队中",
+    "waiting_slot": "排队中（等待出图槽位或启动间隔）",
     "running": "运行中",
     "completed": "完成",
     "failed": "失败",
@@ -141,6 +151,12 @@ DEFAULT_CONFIG = {
     # 可写调用（exec）时 Claude 的 Bash 是否在沙箱里跑：只能写项目目录、--add-dir 目录和 $TMPDIR，不能联网，
     # 与 Codex 的 workspace-write 一致。需要联网装依赖等、确认风险后可改为 false（恢复不加沙箱）
     "claude_exec_sandbox": True,
+    # Codex 出图同时运行的路数（1–3）。1 为单路；改小后，已在高位槽上运行的任务跑完才真正生效
+    "image_concurrency": 1,
+    # 出图任务排队等槽位的最长时间（秒），超时记为失败，不自动重发
+    "image_queue_timeout_seconds": 1200,
+    # 任意两次出图启动之间的随机间隔（秒）[最小, 最大]，不分槽位全局共享
+    "image_launch_gap_seconds": [10, 20],
 }
 
 # 快照设置
@@ -310,10 +326,18 @@ def read_json(path, default=None):
 
 
 def write_json(path, data):
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, path)
+    # 临时文件名带进程号、时间和线程号：多个进程同时写同一个状态文件时不会互相踩
+    tmp = "%s.tmp.%s" % (path, _unique_suffix())
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def append_jsonl(path, data):
@@ -727,7 +751,7 @@ def describe_me(me, agent=None):
 
 
 # ---------------------------------------------------------------- 组装调用
-def build_prompt(agent, kind, rel_request, quote, root="", caller="", web=False, sandboxed=False):
+def build_prompt(agent, kind, rel_request, quote, root="", caller="", web=False, sandboxed=False, stage_dir=""):
     name = AGENT_NAMES[agent]
     caller_str = caller or os.environ.get("PEER_CALLER") or "主会话"
     kind_cn, mode = KINDS[kind]
@@ -752,14 +776,22 @@ def build_prompt(agent, kind, rel_request, quote, root="", caller="", web=False,
                        "方案所依赖的关键假设必须显式标明为【假设】，并写明验证方式。")
         return prompt
     if kind == "image":
-        root_info = ("\n项目根目录绝对路径为：%s（已授权写入，请在此目录下读取参考文件并将生成的图片保存至该目录下的指定路径）。" % root) if root else ""
+        root_info = ("\n项目根目录绝对路径为：%s（只读：可在此目录下读取任务说明指定的参考文件，但不要直接往项目里写文件）。" % root) if root else ""
+        out_dir = os.path.join(stage_dir, "out") if stage_dir else "out"
+        stage_info = ("\n暂存目录（本次唯一可写位置）：%s\n"
+                      "请把生成的图片保存到暂存目录中（如果生图工具把图片存在别处，请复制到暂存目录），"
+                      "然后在暂存目录写一份 manifest.json，格式为："
+                      "{\"files\": [{\"file\": \"暂存目录内的文件名\", \"target\": \"任务说明指定的目标绝对路径（含文件名）\"}]}。"
+                      "peer 会在你结束后按 manifest 把图片发布到目标路径；目标已有同名文件时不会覆盖。"
+                      "任务说明只给了相对路径时，按项目根目录换算成绝对路径；没有指定目标路径时 target 留空字符串，并在汇报中说明。"
+                      % out_dir)
         return ("你是作为对等协作模型被调用的 %s（调用方：%s），本次任务类型：生成图片（可写）。"
                 "调用方转述的用户原话：「%s」（peer 只核对原话非空，不判断授权范围）。"
                 "本次无法与用户交互确认：只生成原话和任务说明明确要求的图片；两者没有明确要求生成图片或互相矛盾时，不要生成，直接说明情况。"
-                "请先完整阅读任务说明文件 %s。%s\n"
-                "生图特别约束：请严格在项目根目录下操作，仅使用内置生图工具生成所要求的单张图片并保存至目标路径；"
+                "请先完整阅读任务说明文件 %s。%s%s\n"
+                "生图特别约束：仅使用内置生图工具生成所要求的单张图片，保存到暂存目录并写好 manifest.json；"
                 "严禁遍历或搜索工作区其他无关文件，严禁自我多轮重复重绘，生成并保存后立即按末尾回复格式用中文汇报。"
-                % (name, caller_str, quote, rel_request, root_info))
+                % (name, caller_str, quote, rel_request, root_info, stage_info))
     prompt = ("你是作为对等协作模型被调用的 %s（调用方：%s），本次任务类型：%s（可写）。"
               "调用方转述的用户原话：「%s」（peer 只核对原话非空，不判断授权范围）。"
               "本次无法与用户交互确认：只做原话和任务说明明确要求的改动；原话只是提问、要讲解，"
@@ -949,6 +981,12 @@ ROUTE_REVIEW_WORDS = ["审阅", "排查", "检查", "查看", "看看", "核查"
 ROUTE_REVIEW_EN_RE = re.compile(r"\b(?:review|inspect|audit|diff|check)\b")
 ROUTE_PLAN_WORDS = ["出方案", "出计划", "设计方案", "怎么做", "出个计划", "重构方案", "方案", "计划", "思路"]
 ROUTE_IMAGE_WORDS = ["生图", "生成图片", "出图", "画一张", "做一张", "出海报", "做立绘"]
+# “出 3 张测试图”“画几幅插画”“生成两张海报”：动词 + 数量 + 张/幅，同一句内 12 字以内跟着图类名词。
+# “出”前若是 找/指/选/挑/列/看/查/认/读/输/导/拿/算/想/说/写，则是“找出……”之类的读取动作，不算出图。
+ROUTE_IMAGE_COUNT_RE = re.compile(
+    r"(?:(?<![找指选挑列看查认读输导拿算想说写])出|画|做|生成|来)\s*"
+    r"(?:[0-9０-９]+|[一二两三四五六七八九十百几多]+)?\s*(?:张|幅)"
+    r"[^，。；！？,;.!?\n]{0,12}?(?:图|插画|海报|立绘|照片|头像|封面|壁纸)")
 ROUTE_EDIT_WORDS = ["修改", "实现", "编辑", "写入", "创建", "新建", "修复", "重构", "编写", "修掉", "改一下", "删除"]
 ROUTE_ADVICE_WORDS = ["为什么", "怎么看", "分析一下", "给个建议", "给个结论", "结论", "建议"]
 # 提问与讲解：句子里出现修改类词（“实现”“修复”“创建者”）也只是在问或在要讲解，不是要求动手，一律不进可写 exec。
@@ -998,7 +1036,7 @@ def route_request(content):
         kind = "review"
     elif any(w in raw_l for w in ROUTE_PLAN_WORDS):
         kind = "plan"
-    elif any(w in raw_l for w in ROUTE_IMAGE_WORDS):
+    elif any(w in raw_l for w in ROUTE_IMAGE_WORDS) or ROUTE_IMAGE_COUNT_RE.search(raw_l):
         kind = "image"
     elif has_edit_word and not (is_question or is_explain):
         kind = "exec"
@@ -1214,14 +1252,21 @@ def acquire_write_lock(root, run_id):
 
 
 def release_write_lock(root, run_id):
-    """只释放属于 run_id 的写锁，杜绝误删并发新进程的锁。"""
+    """只释放属于 run_id 的写锁，杜绝误删并发新进程的锁。
+
+    与抢锁、回收共用同一把 flock 互斥，并核对 run_id 与 inode：早退路径先写终态、锁被别人回收换新之后，
+    这里读到的已是新锁，不会误删。"""
     p = write_lock_path(root)
-    lock = read_json(p, {}) or {}
-    if isinstance(lock, dict) and lock.get("run_id") == run_id:
+    if not os.path.lexists(p):
+        return
+    with _WriteLockGuard(p):
         try:
-            os.remove(p)
-        except OSError:
-            pass
+            st = os.stat(p)
+        except FileNotFoundError:
+            return
+        lock = read_json(p, {}) or {}
+        if isinstance(lock, dict) and lock.get("run_id") == run_id:
+            _rename_and_verify(p, run_id, st.st_ino)
 
 
 def stop_lock_paths_for(agent=None):
@@ -1256,114 +1301,317 @@ def check_circuit_breaker(agent=None):
             % (p, reason or "上一次调用触发了严重鉴权或风控异常"), 3)
 
 
+def _flock_fd(path, shared=False, blocking=False):
+    """以 flock 取得锁，返回持有锁的文件描述符（int）；非阻塞且锁被占用时返回 None。
+
+    描述符默认不可继承；需要让锁跟随子进程时，把它放进 Popen 的 pass_fds。
+    同一打开文件的所有副本都关闭（包括子进程及其派生进程退出）后，系统才自动释放锁。"""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    if not fcntl:
+        return fd  # 无 flock 的平台（原生 Windows）优雅降级：不做互斥
+    flags = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+    if not blocking:
+        flags |= fcntl.LOCK_NB
+    try:
+        fcntl.flock(fd, flags)
+        return fd
+    except (BlockingIOError, OSError):
+        os.close(fd)
+        return None
+
+
+def _close_fd(fd):
+    if fd is None:
+        return
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
+class LaunchGate:
+    """启动闸门：全局短时互斥。持有期间做“最后检查 STOP → 节流 → 拉起子进程”，或写入 STOP。
+
+    两件事共用这一把锁，写下 STOP 之后任何一路都不可能再被拉起。"""
+
+    def __enter__(self):
+        self.fd = _flock_fd(LAUNCH_GATE_PATH, blocking=True)
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if self.fd is not None and fcntl:
+            try:
+                fcntl.flock(self.fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        _close_fd(self.fd)
+        self.fd = None
+
+
 def trigger_circuit_breaker(reason, run_id, agent=None):
     target = os.path.join(PEER_HOME, f"STOP-{agent}") if agent else STOP_LOCK_PATH
     try:
         content = "触发原因：%s\n触发时间：%s\n关联运行：%s\n所属渠道：%s\n" % (reason, iso(), run_id, agent or "全局")
-        with open(target, "w", encoding="utf-8") as f:
-            f.write(content)
+        with LaunchGate():
+            with open(target, "w", encoding="utf-8") as f:
+                f.write(content)
+                f.flush()
+                os.fsync(f.fileno())
         print("\n【peer 严重安全警报】已触发熔断停机锁（%s）！" % target)
         print("原因：%s。已阻断后续自动调用以防止连带封号！（注：严禁 Agent 自动删除此锁，必须由用户人工核实处理）\n" % reason)
     except Exception as e:
         sys.stderr.write("[peer] 写入 STOP 熔断锁失败: %s\n" % e)
 
 
-class ImageGlobalLock:
-    """跨进程、跨工作区全局生图互斥锁与拟人化冷却控制器。"""
-    def __init__(self, run_id=""):
-        self.run_id = run_id
-        self.fd = None
-        self.start_ts = None
+def image_slot_path(i):
+    return IMAGE_LOCK_PATH if i == 0 else "%s.%d" % (IMAGE_LOCK_PATH, i)
 
-    def __enter__(self):
-        try:
-            os.makedirs(os.path.dirname(IMAGE_LOCK_PATH), exist_ok=True)
-            self.fd = open(IMAGE_LOCK_PATH, "a+", encoding="utf-8")
-            # 非阻塞轮询获取全局排他锁，带排队总超时（300秒），杜绝无限阻塞
-            t0 = time.time()
-            timeout = 300.0
-            locked = False
-            while time.time() - t0 < timeout:
-                if fcntl:
-                    try:
-                        fcntl.flock(self.fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                        locked = True
-                        break
-                    except (BlockingIOError, OSError):
-                        time.sleep(1.0)
-                else:
-                    # Windows 或无 fcntl 环境优雅降级
-                    locked = True
-                    break
-            if not locked:
-                raise TimeoutError("排队获取全局生图排他锁超时（%d秒）。前序生图任务可能仍在运行中。" % int(timeout))
-        except Exception as e:
-            if self.fd:
-                try:
-                    self.fd.close()
-                except Exception:
-                    pass
-                self.fd = None
-            raise RuntimeError("获取全局生图排他锁失败（%s）: %s。为防止并发滥用，放弃执行本次生图。" % (IMAGE_LOCK_PATH, e))
-        self.enforce_cooldown()
-        self.record_start()
-        return self
 
-    def enforce_cooldown(self):
-        if TEST_MODE or not os.path.exists(IMAGE_COOLDOWN_PATH):
-            return
+def image_concurrency(cfg):
+    try:
+        n = int((cfg or {}).get("image_concurrency", 1))
+    except (TypeError, ValueError):
+        n = 1
+    return max(1, min(IMAGE_CONCURRENCY_MAX, n))
+
+
+def image_queue_timeout(cfg):
+    try:
+        v = float((cfg or {}).get("image_queue_timeout_seconds", 1200))
+    except (TypeError, ValueError):
+        v = 1200.0
+    return max(10.0, v)
+
+
+def image_launch_gap(cfg):
+    raw = (cfg or {}).get("image_launch_gap_seconds", [10, 20])
+    try:
+        lo, hi = float(raw[0]), float(raw[1])
+    except (TypeError, ValueError, IndexError, KeyError):
+        lo, hi = 10.0, 20.0
+    floor = 0.0 if TEST_MODE else IMAGE_GAP_FLOOR
+    lo = max(floor, lo)
+    hi = max(lo, hi)
+    return lo, hi
+
+
+def _legacy_last_image_ts():
+    """0.1.6 及以前版本写的单路冷却记录：新旧版本混跑或刚升级时，作为节流的参考。"""
+    data = read_json(IMAGE_COOLDOWN_PATH, None)
+    if not isinstance(data, dict):
+        return 0.0
+    vals = []
+    for k in ("end_time", "start_time", "timestamp"):
         try:
-            with open(IMAGE_COOLDOWN_PATH, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            last_ts = max(float(data.get("end_time", 0)),
-                          float(data.get("start_time", 0)),
-                          float(data.get("timestamp", 0)))
-            if last_ts <= 0:
-                return
-            elapsed = time.time() - last_ts
-            import random
-            target_cooldown = random.uniform(20.0, 30.0)
-            if elapsed < target_cooldown:
-                wait_sec = max(0.0, min(target_cooldown - elapsed, 30.0))
-                if wait_sec > 0.05:
-                    print("[peer] 拟人生图安全冷却中：距离上一张出图不足 %.1f 秒，休眠等待 %.1f 秒……" % (target_cooldown, wait_sec))
-                    sys.stdout.flush()
-                    time.sleep(wait_sec)
-        except Exception:
+            vals.append(float(data.get(k) or 0))
+        except (TypeError, ValueError):
             pass
+    return max(vals) if vals else 0.0
 
-    def record_start(self):
-        try:
-            self.start_ts = time.time()
-            write_json(IMAGE_COOLDOWN_PATH, {
-                "start_time": self.start_ts,
-                "timestamp": self.start_ts,
-                "time": iso(),
-                "state": "generating",
-                "run_id": self.run_id
-            })
-        except Exception:
-            pass
 
-    def __exit__(self, exc_type, exc_val, exc_tb):
-        try:
-            write_json(IMAGE_COOLDOWN_PATH, {
-                "start_time": self.start_ts,
-                "end_time": time.time(),
-                "timestamp": time.time(),
-                "time": iso(),
-                "state": "idle",
-                "last_run_id": self.run_id
-            })
-        except Exception:
-            pass
-        if self.fd:
+def image_throttle_wait(cfg):
+    """返回距离下次允许出图启动还要等多少秒（<=0 表示现在可以启动）。调用方须持有启动闸门。"""
+    lo, _hi = image_launch_gap(cfg)
+    data = read_json(IMAGE_THROTTLE_PATH, {}) or {}
+    try:
+        next_ok = float(data.get("next_allowed_ts") or 0)
+    except (TypeError, ValueError):
+        next_ok = 0.0
+    legacy = _legacy_last_image_ts()
+    if legacy > 0:
+        next_ok = max(next_ok, legacy + lo)
+    return next_ok - time.time()
+
+
+def image_throttle_record(cfg, run_id, slot):
+    """记录一次出图启动，并随机安排下次允许启动的时间。调用方须持有启动闸门。"""
+    import random
+    lo, hi = image_launch_gap(cfg)
+    t = time.time()
+    gap = random.uniform(lo, hi)
+    data = read_json(IMAGE_THROTTLE_PATH, {}) or {}
+    hist = data.get("recent") if isinstance(data.get("recent"), list) else []
+    hist = (hist + [{"run_id": run_id, "slot": slot, "launched_ts": t, "time": iso()}])[-20:]
+    write_json(IMAGE_THROTTLE_PATH, {"last_launch_ts": t, "last_run_id": run_id, "gap_seconds": round(gap, 1),
+                                     "next_allowed_ts": t + gap, "next_allowed": iso(datetime.datetime.fromtimestamp(t + gap)),
+                                     "recent": hist})
+
+
+def image_slot_status(cfg):
+    """探测各槽位占用情况：[(槽号, 是否占用, 占用者信息)]。只用非阻塞探测，探测完立即放开。"""
+    out = []
+    for i in range(IMAGE_CONCURRENCY_MAX):
+        p = image_slot_path(i)
+        if not os.path.exists(p) and i >= image_concurrency(cfg):
+            continue
+        fd = _flock_fd(p)
+        if fd is not None:
+            _close_fd(fd)
+            out.append((i, False, {}))
+        else:
+            out.append((i, True, read_json(p + ".owner.json", {}) or {}))
+    return out
+
+
+def project_rw_path(root):
+    return os.path.join(root, ".peer-review", "project.rw")
+
+
+def project_rw_busy(root, want_shared):
+    """非阻塞探测项目读写协调锁：出图取共享锁、exec 取独占锁。返回 True 表示当前拿不到。"""
+    fd = _flock_fd(project_rw_path(root), shared=want_shared)
+    if fd is None:
+        return True
+    _close_fd(fd)
+    return False
+
+
+def write_lock_active(root):
+    """项目写锁（exec 用）是否被一个仍在运行的调用持有。供出图受理时判断同项目是否有 exec 在跑（兼容旧版 peer）。"""
+    p = write_lock_path(root)
+    info = read_json(p, None)
+    if not isinstance(info, dict) or not info.get("run_id"):
+        return bool(os.path.lexists(p))
+    st = read_json(os.path.join(root, ".peer-review", "runs", str(info["run_id"]), "status.json"), {}) or {}
+    if st.get("state") in TERMINAL:
+        return False
+    return pid_alive(info.get("pid")) or pid_alive(info.get("child_pid")) or pid_alive(st.get("pid")) \
+        or pid_alive(st.get("child_pid"))
+
+
+IMAGE_SKIP_PARTS = {".git", ".peer-review"}
+
+
+def publish_image_outputs(meta):
+    """按暂存目录里的 manifest.json 把图片无覆盖地发布到目标路径。返回 (发布结果 Markdown, 发布清单)。
+
+    - 只发布暂存目录内的普通文件（不跟随软链接）；
+    - 目标必须在项目根目录或 --add-dir 指定目录之内，且不在 .git / .peer-review 内；
+    - 先复制到目标目录的临时文件，再用 os.link 原子创建目标：目标已存在则不覆盖，图片留在暂存目录。"""
+    out_dir = os.path.join(meta.get("exec_cwd") or "", "out")
+    allowed = [os.path.realpath(meta["root"])] + [os.path.realpath(d) for d in meta.get("publish_dirs") or []]
+    rows, published = [], []
+    staged = []
+    if os.path.isdir(out_dir):
+        for dp, dns, fns in os.walk(out_dir):
+            for fn in fns:
+                full = os.path.join(dp, fn)
+                if os.path.relpath(full, out_dir) == "manifest.json":
+                    continue
+                staged.append(os.path.realpath(full))
+    manifest = read_json(os.path.join(out_dir, "manifest.json"), None)
+    items = manifest.get("files") if isinstance(manifest, dict) else None
+    listed = set()
+    if not isinstance(items, list):
+        note = "暂存目录里没有可用的 manifest.json，本次没有发布任何文件"
+        rows.append("- ⚠️ %s；暂存文件原样保留在：%s" % (note, out_dir))
+    else:
+        for it in items:
+            if not isinstance(it, dict):
+                rows.append("- ⚠️ manifest 中有一项不是对象，已跳过")
+                continue
+            src_raw = str(it.get("file") or "").strip()
+            tgt_raw = str(it.get("target") or "").strip()
+            src = os.path.realpath(src_raw if os.path.isabs(src_raw) else os.path.join(out_dir, src_raw))
+            listed.add(src)
+            if not src_raw or not _inside(src, os.path.realpath(out_dir)) or not os.path.isfile(src) \
+                    or os.path.islink(os.path.join(out_dir, src_raw)):
+                rows.append("- ⚠️ 未发布：暂存文件不存在或不在暂存目录内（%s）" % (src_raw or "空"))
+                continue
+            if not tgt_raw:
+                rows.append("- ⚠️ 未发布：没有目标路径，文件留在暂存目录：%s" % src)
+                continue
+            tgt = os.path.abspath(os.path.expanduser(tgt_raw if os.path.isabs(os.path.expanduser(tgt_raw))
+                                                     else os.path.join(meta["root"], tgt_raw)))
+            parent = os.path.dirname(tgt)
+            parent_real = os.path.realpath(parent)
+            tgt_real = os.path.join(parent_real, os.path.basename(tgt))
+            base = next((r for r in allowed if _inside(tgt_real, r)), None)
+            if not base or any(part in IMAGE_SKIP_PARTS for part in os.path.relpath(tgt_real, base).split(os.sep)):
+                rows.append("- ⚠️ 未发布：目标不在项目目录或 --add-dir 目录内（%s），文件留在暂存目录：%s" % (tgt, src))
+                continue
+            if os.path.lexists(tgt_real):
+                rows.append("- ⚠️ 未发布：目标已存在同名文件，没有覆盖（%s），文件留在暂存目录：%s" % (tgt_real, src))
+                continue
             try:
-                if fcntl:
-                    fcntl.flock(self.fd.fileno(), fcntl.LOCK_UN)
-                self.fd.close()
-            except Exception:
-                pass
+                os.makedirs(parent_real, exist_ok=True)
+                tmp = os.path.join(parent_real, ".%s.peer-tmp.%s" % (os.path.basename(tgt_real), _unique_suffix()))
+                shutil.copy2(src, tmp)
+                try:
+                    os.link(tmp, tgt_real)  # 目标已存在时原子失败，绝不覆盖
+                    ok = True
+                except FileExistsError:
+                    ok = False
+                finally:
+                    try:
+                        os.unlink(tmp)
+                    except OSError:
+                        pass
+            except OSError as e:
+                rows.append("- ⚠️ 未发布：写入目标失败（%s）：%s，文件留在暂存目录：%s" % (tgt_real, e, src))
+                continue
+            if not ok:
+                rows.append("- ⚠️ 未发布：目标已存在同名文件，没有覆盖（%s），文件留在暂存目录：%s" % (tgt_real, src))
+                continue
+            size = os.path.getsize(tgt_real)
+            published.append({"source": src, "target": tgt_real, "bytes": size})
+            rows.append("- 已发布：%s（%s 字节）" % (tgt_real, size))
+    for s in staged:
+        if s not in listed:
+            rows.append("- ⚠️ 未列入 manifest，留在暂存目录：%s" % s)
+    md = "## 发布结果\n\n" + ("\n".join(rows) if rows else "- （暂存目录为空，没有生成任何文件）") + "\n"
+    return md, published
+
+
+class _LaunchAbort(Exception):
+    def __init__(self, msg, stop=False):
+        Exception.__init__(self, msg)
+        self.stop = stop
+
+
+def image_acquire_and_launch(meta, status_path, launch, held_fds):
+    """出图任务：拿项目共享锁 → 排队抢槽位 → 在启动闸门内检查 STOP 与节流后拉起子进程。
+
+    held_fds 收集本次持有的锁描述符（由调用方在收尾时关闭）；锁描述符也交给子进程，
+    管理进程被强制结束时，只要 Codex 进程还活着，槽位和项目锁就一直占着。"""
+    cfg = load_config()
+    n = image_concurrency(cfg)
+    deadline = time.time() + image_queue_timeout(cfg)
+    rw_fd = _flock_fd(project_rw_path(meta["root"]), shared=True)
+    if rw_fd is None:
+        raise _LaunchAbort("这个项目里有一个修改执行（exec）调用正在运行，出图与它互斥；等它结束后再试，可用 peer status 查看。")
+    held_fds.append(rw_fd)
+    slot_fd, slot = None, None
+    write_json(status_path, {"state": "waiting_slot", "pid": os.getpid(), "time": iso(), "concurrency": n})
+    while True:
+        stop_p, stop_reason = get_active_stop_lock(meta.get("agent"))
+        if stop_p:
+            raise _LaunchAbort("安全熔断停机锁生效中（%s）：已放弃排队，没有拉起子进程。" % (stop_reason or stop_p), stop=True)
+        if slot_fd is None:
+            for i in range(n):
+                fd = _flock_fd(image_slot_path(i))
+                if fd is not None:
+                    slot_fd, slot = fd, i
+                    held_fds.append(fd)
+                    write_json(image_slot_path(i) + ".owner.json",
+                               {"run_id": meta["run_id"], "root": meta["root"], "pid": os.getpid(), "time": iso()})
+                    break
+        wait = 1.0
+        if slot_fd is not None:
+            with LaunchGate():
+                stop_p, stop_reason = get_active_stop_lock(meta.get("agent"))
+                if stop_p:
+                    raise _LaunchAbort("安全熔断停机锁生效中（%s）：已阻止该任务拉起子进程。" % (stop_reason or stop_p), stop=True)
+                wait = image_throttle_wait(cfg)
+                if wait <= 0:
+                    child = launch(pass_fds=[rw_fd, slot_fd], extra_status={"slot": slot, "concurrency": n})
+                    image_throttle_record(cfg, meta["run_id"], slot)
+                    return child
+        if time.time() >= deadline:
+            raise _LaunchAbort("排队等待出图槽位超时（%d 秒，并发 %d 路）。没有拉起子进程，也不会自动重发。"
+                               % (int(image_queue_timeout(cfg)), n))
+        time.sleep(max(0.2, min(1.0, wait)))
 
 
 def scan_fatal_auth_error(err_path, info_error="", state="", exit_code=None):
@@ -1478,7 +1726,15 @@ def cmd_ask(a, env=None):
             n += 1
             run_id = "%s-%d" % (base_id, n)
 
-    if mode == "write":
+    if kind == "image":
+        # 出图不占项目写锁（多路可并存），但与同项目的 exec 互斥：受理时先探测一次，后台启动时再以共享锁为准
+        if project_rw_busy(root, want_shared=True) or write_lock_active(root):
+            shutil.rmtree(rdir, ignore_errors=True)
+            die("这个项目里有一个修改执行（exec）调用正在运行，出图与它互斥。等它结束后再试，可用 peer status 查看。", 4)
+    elif mode == "write":
+        if project_rw_busy(root, want_shared=False):
+            shutil.rmtree(rdir, ignore_errors=True)
+            die("这个项目里有出图任务正在运行或排队，修改执行（exec）与它互斥。等它们结束后再试，可用 peer status 查看。", 4)
         err = acquire_write_lock(root, run_id)
         if err:
             shutil.rmtree(rdir, ignore_errors=True)
@@ -1490,19 +1746,22 @@ def cmd_ask(a, env=None):
         f.write(req_text.rstrip() + "\n\n---\n\n## 回复格式\n\n" + reply_format(kind, req_text) + "\n")
 
     iso_work = None
+    publish_dirs = []
     if kind == "image":
-        # 隔离工作区：主工作区置于纯净独立目录，仅含 request.md，杜绝 Codex 启动扫描 800+ 项目文件
+        # 隔离工作区：主工作区置于纯净独立目录，仅含 request.md，杜绝 Codex 启动扫描 800+ 项目文件。
+        # 写入隔离：Codex 只能写本次运行的 work/（图片放 work/out/ 并写 manifest.json），项目根目录和 --add-dir
+        # 目录不再给写权限，只作为发布目标的允许范围；结束后由 peer 无覆盖发布，多路并发时互不覆盖、改动清单不串
         iso_work = os.path.join(rdir, "work")
-        os.makedirs(iso_work, exist_ok=True)
+        os.makedirs(os.path.join(iso_work, "out"), exist_ok=True)
         shutil.copy2(os.path.join(rdir, "request.md"), os.path.join(iso_work, "request.md"))
         rel_request = "request.md"
-        if root not in add_dirs:
-            add_dirs.append(root)
+        publish_dirs = [d for d in add_dirs if d != root]
+        add_dirs = []
     else:
         rel_request = os.path.relpath(os.path.join(rdir, "request.md"), root)
 
     snap_info = None
-    if mode == "write":
+    if mode == "write" and kind != "image":
         print("可写调用：正在给项目做快照……")
         try:
             m = snapshot(root, os.path.join(rdir, "snapshot"))
@@ -1515,12 +1774,12 @@ def cmd_ask(a, env=None):
     web = read_web_enabled(cfg, agent, mode, a)
     sandboxed = agent == "claude" and mode == "write" and claude_uses_sandbox(cfg, mode)
     prompt = build_prompt(agent, kind, rel_request, quote, root=root, caller=getattr(a, "caller", ""), web=web,
-                          sandboxed=sandboxed)
+                          sandboxed=sandboxed, stage_dir=iso_work or "")
     args = build_args(cfg, agent, kind, prompt, rdir, add_dirs, me, iso_work=iso_work, web=web)
     timeout_mins = 10 if kind == "image" else cfg["timeout_minutes"][mode]
     meta = {"run_id": run_id, "agent": agent, "kind": kind, "mode": mode, "root": root,
             "exec_cwd": iso_work or root,
-            "request_source": req, "quote": quote, "add_dirs": add_dirs, "created": iso(),
+            "request_source": req, "quote": quote, "add_dirs": add_dirs, "publish_dirs": publish_dirs, "created": iso(),
             "auth": {"category": cat, "desc": desc}, "args": args, "snapshot": snap_info,
             "timeout_minutes": timeout_mins, "model_effort": me, "web": web}
     write_json(os.path.join(rdir, "meta.json"), meta)
@@ -1537,7 +1796,7 @@ def cmd_ask(a, env=None):
             AGENT_NAMES[agent], KINDS[kind][0], MODE_CN[mode], m_disp, e_disp, st_part, run_id))
         sys.stdout.flush()
         cmd_run(rdir)
-        a.run_id, a.timeout = run_id, 10
+        a.run_id, a.timeout = [run_id], 10
         cmd_wait(a)
         return
     devnull = open(os.devnull, "wb")
@@ -1552,6 +1811,11 @@ def cmd_ask(a, env=None):
     print("记录目录：%s" % rdir)
     if snap_info:
         print("调用前快照：%d 个文件" % snap_info["files"])
+    if kind == "image":
+        lo, hi = image_launch_gap(cfg)
+        print("出图并发：最多 %d 路；任意两次启动间隔 %g–%g 秒；槽位占满时自动排队（最长 %d 秒）。"
+              % (image_concurrency(cfg), lo, hi, int(image_queue_timeout(cfg))))
+        print("暂存目录：%s（结束后按 manifest 无覆盖发布）" % os.path.join(iso_work, "out"))
     print("今天第 %d 次调用 %s。" % (today_count(agent), AGENT_NAMES[agent]))
     print("下一步：peer wait %s --cwd \"%s\"" % (run_id, root))
 
@@ -1823,9 +2087,14 @@ def cmd_run(run_dir):
         return
 
     started = now()
-    write_json(status_path, {"state": "running", "pid": os.getpid(), "started": iso(started)})
+    is_image = meta.get("kind") == "image"
+    if not is_image:
+        write_json(status_path, {"state": "running", "pid": os.getpid(), "started": iso(started)})
     state, code = "failed", None
     child = None
+    held_fds = []          # 本次持有的 flock 描述符（项目读写锁、出图槽位），收尾时在熔断扫描之后才关闭
+    launch_info = {}       # 子进程实际启动 / 结束时间与槽位，写进最终状态，便于核对多路是否重叠
+    abort_msg, abort_stop = "", False
 
     def _sig_cleanup(signum, frame):
         if child and child.pid:
@@ -1845,41 +2114,11 @@ def cmd_run(run_dir):
         except (ValueError, OSError):
             pass
 
-    image_lock_ctx = None
-    if meta.get("kind") == "image":
-        try:
-            image_lock_ctx = ImageGlobalLock(meta["run_id"])
-            image_lock_ctx.__enter__()
-        except Exception as e:
-            msg = "获取全局生图排他锁失败：%s" % e
-            write_json(status_path, {"state": "failed", "pid": os.getpid(), "error": msg, "ended": iso()})
-            with open(out_path, "a", encoding="utf-8") as fo:
-                fo.write("\n[peer 锁保护] " + msg + "\n")
-            banner = "> [!CAUTION]\n> **【生图排他锁获取失败】** %s\n\n为防止并发风控，已安全放弃本次执行。\n" % msg
-            with open(os.path.join(run_dir, "response.md"), "w", encoding="utf-8") as f:
-                f.write(banner)
-            release_write_lock(meta["root"], meta["run_id"])
-            return
-
-        # 拿到锁并休眠冷却结束后，在启动子进程前严格复查 STOP 熔断锁
-        stop_p, stop_reason = get_active_stop_lock(meta.get("agent"))
-        if stop_p:
-            image_lock_ctx.__exit__(None, None, None)
-            image_lock_ctx = None
-            msg = "安全熔断停机锁生效中（%s）：已阻止该任务拉起子进程！" % (stop_reason or "已锁停")
-            write_json(status_path, {"state": "failed", "pid": os.getpid(), "error": msg, "circuit_breaker": True, "ended": iso()})
-            with open(out_path, "a", encoding="utf-8") as fo:
-                fo.write("\n[peer 熔断保护] " + msg + "\n")
-            banner = "> [!CAUTION]\n> **【安全熔断停机已触发】** 检测到严重鉴权异常或封禁风险，已启动停机保护阻止调用（%s）！请人工排查确认安全后由用户本人删除停机锁恢复（严禁 Agent 自动删除）。\n\n" % stop_p
-            with open(os.path.join(run_dir, "response.md"), "w", encoding="utf-8") as f:
-                f.write(banner + msg + "\n")
-            release_write_lock(meta["root"], meta["run_id"])
-            return
-
     info = {"ok": False, "error": "", "answer": "", "models": [], "usage": {}, "warnings": []}
     changes_md = ""
     triggered_cb = False
     stalled = False
+    stop_killed = False
     pumps = []
 
     try:
@@ -1889,48 +2128,79 @@ def cmd_run(run_dir):
                 extra_env = child_env_extra(load_config())[0]
             except SystemExit:  # 配置在 ask 之后被改坏：不附加变量，照常启动
                 extra_env = {}
-            child = subprocess.Popen(meta["args"], cwd=exec_cwd, stdin=subprocess.DEVNULL,
+
+            def _launch(pass_fds=(), extra_status=None):
+                c = subprocess.Popen(meta["args"], cwd=exec_cwd, stdin=subprocess.DEVNULL,
                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                     env=child_env(extra=extra_env), start_new_session=True)
-            pumps = [threading.Thread(target=pump, args=(child.stdout, out_path), daemon=True),
-                     threading.Thread(target=pump, args=(child.stderr, err_path), daemon=True)]
-            for th in pumps:
-                th.start()
-            st = read_json(status_path, {})
-            st["child_pid"] = child.pid
-            write_json(status_path, st)
-            if meta.get("mode") == "write":
-                try:
-                    wlock_p = write_lock_path(meta["root"])
-                    wlock_info = read_json(wlock_p, {}) or {}
-                    if wlock_info.get("run_id") == meta["run_id"]:
-                        wlock_info["child_pid"] = child.pid
-                        write_json(wlock_p, wlock_info)
-                except Exception:
-                    pass
+                                     env=child_env(extra=extra_env), start_new_session=True,
+                                     pass_fds=tuple(pass_fds))
+                pumps.extend([threading.Thread(target=pump, args=(c.stdout, out_path), daemon=True),
+                              threading.Thread(target=pump, args=(c.stderr, err_path), daemon=True)])
+                for th in pumps:
+                    th.start()
+                launch_info.update(extra_status or {})
+                launch_info["child_started"] = iso()
+                launch_info["child_started_ts"] = time.time()
+                st = {"state": "running", "pid": os.getpid(), "started": iso(started), "child_pid": c.pid}
+                st.update(launch_info)
+                write_json(status_path, st)
+                if meta.get("mode") == "write" and not is_image:
+                    try:
+                        wlock_p = write_lock_path(meta["root"])
+                        wlock_info = read_json(wlock_p, {}) or {}
+                        if wlock_info.get("run_id") == meta["run_id"]:
+                            wlock_info["child_pid"] = c.pid
+                            write_json(wlock_p, wlock_info)
+                    except Exception:
+                        pass
+                return c
+
+            if is_image:
+                child = image_acquire_and_launch(meta, status_path, _launch, held_fds)
+            elif meta.get("mode") == "write":
+                # exec 取项目独占协调锁：与同项目的出图任务互斥；锁随子进程持有
+                rw_fd = _flock_fd(project_rw_path(meta["root"]))
+                if rw_fd is None:
+                    raise _LaunchAbort("这个项目里有出图任务正在运行或排队，修改执行（exec）与它互斥；没有拉起子进程。")
+                held_fds.append(rw_fd)
+                child = _launch(pass_fds=[rw_fd])
+            else:
+                child = _launch()
             deadline = time.time() + meta["timeout_minutes"] * 60
+            poll = 5 if is_image else 15  # 出图每 5 秒复查一次 STOP，另一路熔断后尽快终止本路
             while True:
                 try:
-                    code = child.wait(timeout=15)
+                    code = child.wait(timeout=poll)
                     state = "completed" if code == 0 else "failed"
                     break
                 except subprocess.TimeoutExpired:
                     pass
-                if time.time() >= deadline:
+                if is_image and get_active_stop_lock(meta.get("agent"))[0]:
+                    # 另一路触发了熔断：立即终止本路，不再等它跑完
+                    state, stop_killed = "failed", True
+                elif time.time() >= deadline:
                     state = "timeout"
                 elif meta["agent"] == "codex" and stalled_after_disconnect(out_path):
                     state, stalled = "failed", True
                 else:
                     continue
                 break
+        except _LaunchAbort as e:
+            abort_msg, abort_stop = str(e), e.stop
+            with open(out_path, "a", encoding="utf-8") as fo:
+                fo.write("\n[peer %s] %s\n" % ("熔断保护" if e.stop else "并发保护", abort_msg))
+            state = "failed"
         except Exception as e:
             with open(err_path, "a", encoding="utf-8") as fe:
                 fe.write("\n[peer] 启动失败：%s\n" % e)
             state = "failed"
         finally:
-            # 统一收尾顺序：先销毁进程组 → 再 join 管道线程 → 再比对快照 → 最后释放写锁。
+            # 统一收尾顺序：先销毁进程组 → 再 join 管道线程 → 熔断扫描 → 发布 / 比对 → 最后释放锁。
             # 正常退出也要清理：直接子进程退出后，留在组内的后台孙进程仍可能改文件或占着管道。
             if child is not None:
+                # 结束时间记在发终止信号之前：terminate_child 发完 SIGTERM 会固定等满宽限期，不代表进程那时才退出
+                launch_info["child_ended"] = iso()
+                launch_info["child_ended_ts"] = time.time()
                 try:
                     terminate_child(child, 5 if child.poll() is None else 1)
                 except Exception:
@@ -1951,7 +2221,11 @@ def cmd_run(run_dir):
             info = parse_codex(out_path, os.path.join(run_dir, "last_message.txt"))
         if state == "completed" and not info["ok"]:
             state = "failed"
-        if state == "failed" and code not in (0, None):
+        if abort_msg:
+            info["error"] = abort_msg
+        elif stop_killed:
+            info["error"] = "运行中检测到安全熔断停机锁（另一路或其他调用已触发），已立即终止本路；请求可能已提交到服务端"
+        elif state == "failed" and code not in (0, None):
             info["error"] = ("进程退出码 %s；" % code) + (info["error"] or "")
         elif state == "failed" and not info["error"]:
             info["error"] = "进程退出码 %s" % code
@@ -1964,8 +2238,33 @@ def cmd_run(run_dir):
                 STALL_MINUTES, ("（重连 %d 次）" % info["disconnects"]) if info.get("disconnects") else "")
             info["interrupt"] = "disconnect"
 
-        # 完整恢复写模式的文件快照审计比对
-        if meta["mode"] == "write":
+        # 深度致命鉴权/封号熔断扫描：分级精准处理。先于发布与全项目比对执行，尽早写下 STOP
+        if child is not None:
+            scan_text = "\n".join(x for x in (info.get("error"), info.get("error_detail")) if x)
+            pat, snippet, err_cat = scan_fatal_auth_error(err_path, scan_text, state=state, exit_code=code)
+            if pat:
+                if err_cat == "banned":
+                    trigger_reason = "捕获致命封号特征 [%s]: %s" % (pat, snippet)
+                    trigger_circuit_breaker(trigger_reason, meta["run_id"], agent=meta["agent"])
+                    info["error"] = ("【已触发安全熔断停机】%s；" % trigger_reason) + (info["error"] or "")
+                    state = "failed"
+                    triggered_cb = True
+                elif err_cat == "relogin":
+                    info["warnings"].append("⚠️ 账号认证失效或需重新登录（[%s]: %s），请执行登录命令刷新凭据；未触发停机锁。" % (pat, snippet))
+
+        if is_image:
+            # 出图：按 manifest 无覆盖发布；改动清单只列本次发布的文件
+            if child is not None:
+                try:
+                    changes_md, published = publish_image_outputs(meta)
+                    write_json(os.path.join(run_dir, "published.json"), published)
+                except Exception as e:
+                    changes_md = "## 发布结果\n\n- ⚠️ 发布失败：%s；暂存文件原样保留在：%s\n" % (
+                        e, os.path.join(meta.get("exec_cwd") or "", "out"))
+                with open(os.path.join(run_dir, "changes.md"), "w", encoding="utf-8") as f:
+                    f.write(changes_md)
+        elif meta["mode"] == "write" and child is not None:
+            # 完整恢复写模式的文件快照审计比对
             try:
                 c = compare(os.path.join(run_dir, "snapshot"), meta["root"])
                 changes_md = changes_markdown(c)
@@ -1975,29 +2274,13 @@ def cmd_run(run_dir):
                     f.write(c["diff"])
             except Exception as e:
                 changes_md = "## 改动清单\n\n生成改动清单失败：%s\n" % e
-
-        # 深度致命鉴权/封号熔断扫描：分级精准处理
-        scan_text = "\n".join(x for x in (info.get("error"), info.get("error_detail")) if x)
-        pat, snippet, err_cat = scan_fatal_auth_error(err_path, scan_text, state=state, exit_code=code)
-        if pat:
-            if err_cat == "banned":
-                trigger_reason = "捕获致命封号特征 [%s]: %s" % (pat, snippet)
-                trigger_circuit_breaker(trigger_reason, meta["run_id"], agent=meta["agent"])
-                info["error"] = ("【已触发安全熔断停机】%s；" % trigger_reason) + (info["error"] or "")
-                state = "failed"
-                triggered_cb = True
-            elif err_cat == "relogin":
-                info["warnings"].append("⚠️ 账号认证失效或需重新登录（[%s]: %s），请执行登录命令刷新凭据；未触发停机锁。" % (pat, snippet))
     finally:
-        # 扫描与熔断写入完成后，才安全释放生图全局锁，彻底杜绝排队任务在写 STOP 前并发拉起
-        if image_lock_ctx:
-            try:
-                image_lock_ctx.__exit__(None, None, None)
-            except Exception:
-                pass
-            image_lock_ctx = None
+        # 熔断扫描与 STOP 写入完成后，才释放槽位与项目协调锁，杜绝排队任务在写 STOP 前被拉起
+        for fd in held_fds:
+            _close_fd(fd)
+        held_fds = []
         # 写锁最后释放；放在 finally 中，信号退出或意外异常也不会遗留本次的锁
-        if meta.get("mode") == "write":
+        if meta.get("mode") == "write" and not is_image:
             release_write_lock(meta["root"], meta["run_id"])
 
     ended = now()
@@ -2009,13 +2292,12 @@ def cmd_run(run_dir):
     except OSError:
         pass
 
-    # Token 用量分级预警与硬熔断
+    # Token 用量预警（只提示，不中断任务、不写 STOP）
+    # 出图门槛依据 2026-11-26 统计的 55 次历史出图：中位约 27 万、九成在 38.5 万以内（大部分为缓存），超过 50 万才算偏大
     input_tokens = int((info.get("usage") or {}).get("input") or 0)
     if meta.get("kind") == "image":
-        if input_tokens > 100_000:
-            info["warnings"].append("⚠️ 单次生图输入消耗达 %s Tokens（超出 10 万硬熔断线），请检查提示词或沙盒环境！" % fmt_tokens(input_tokens))
-        elif input_tokens > 30_000:
-            info["warnings"].append("⚠️ 单次生图输入消耗达 %s Tokens（超出 3 万预警线），请关注上下文大小！" % fmt_tokens(input_tokens))
+        if input_tokens > 500_000:
+            info["warnings"].append("⚠️ 单次生图输入消耗达 %s Tokens（超出 50 万预警线，常态约 15–40 万），只是提示、任务未中断；可检查提示词、参考图或项目是否过大。" % fmt_tokens(input_tokens))
     elif meta.get("mode") == "read" and input_tokens > 1_000_000:
         info["warnings"].append("⚠️ 只读审阅输入消耗达 %s Tokens（超出 100 万软预警线）！" % fmt_tokens(input_tokens))
     elif meta.get("mode") == "write" and input_tokens > 5_000_000:
@@ -2067,8 +2349,10 @@ def cmd_run(run_dir):
                              "exit_code": code, "error": info["error"], "models": info["models"],
                              "model": me.get("model"), "effort": me.get("effort"),
                              "service_tier": me.get("service_tier"), "usage": info.get("usage"),
-                             "duration_seconds": dur, "circuit_breaker": triggered_cb,
-                             "interrupt": info.get("interrupt") or ("timeout" if state == "timeout" else "")})
+                             "duration_seconds": dur, "circuit_breaker": triggered_cb or abort_stop,
+                             "stop_killed": stop_killed,
+                             "interrupt": info.get("interrupt") or ("timeout" if state == "timeout" else ""),
+                             **{k: v for k, v in launch_info.items()}})
     log = {"event": "done", "time": iso(), "agent": meta["agent"], "kind": meta["kind"],
            "run_id": meta["run_id"], "state": state, "root": meta["root"], "usage": info.get("usage")}
     append_jsonl(os.path.join(meta["root"], ".peer-review", "calls.jsonl"), log)
@@ -2082,6 +2366,9 @@ def current_state(run_dir):
     if state == "running" and not pid_alive(st.get("pid")):
         # 管理进程不在了；如果 Codex/Claude 进程还在跑，仍按“运行中”处理，避免重复发起
         state = "running" if pid_alive(st.get("child_pid")) else "unknown"
+    if state == "waiting_slot" and not pid_alive(st.get("pid")):
+        # 排队中的管理进程不在了：没有拉起子进程，也没有结果，按未知处理（不自动重发）
+        state = "unknown"
     if state == "queued":
         created = read_json(os.path.join(run_dir, "meta.json"), {}).get("created")
         try:
@@ -2093,22 +2380,15 @@ def current_state(run_dir):
     return state, st
 
 
-def cmd_wait(a):
-    root = project_root(a.cwd)
-    rdir = run_dir_of(root, a.run_id)
-    deadline = time.time() + max(10, a.timeout)
-    state, st = current_state(rdir)
-    while state in ("queued", "running") and time.time() < deadline:
-        time.sleep(3)
-        state, st = current_state(rdir)
-    if state in ("queued", "running"):
-        print("还在运行（%s）。这不是失败：请再次运行 peer wait %s --cwd \"%s\"，不要重新 ask。" % (STATE_CN[state], a.run_id, root))
-        sys.exit(10)
+ACTIVE_STATES = ("queued", "waiting_slot", "running")
+
+
+def _print_run_result(rdir, state):
     if state == "unknown":
         print("状态未知：后台进程已经不在，但没有写出最终结果。")
         print("不要自动重新调用。请把这个情况告诉用户，由用户决定是否重新发起。")
         print("已有的输出在：%s（stdout.log / stderr.log）" % rdir)
-        sys.exit(11)
+        return 11
     resp = os.path.join(rdir, "response.md")
     try:
         with open(resp, encoding="utf-8") as f:
@@ -2118,7 +2398,52 @@ def cmd_wait(a):
     print("\n（完整结果：%s）" % resp)
     if os.path.exists(os.path.join(rdir, "changes.diff")):
         print("（改动差异：%s）" % os.path.join(rdir, "changes.diff"))
-    sys.exit(0 if state == "completed" else 12)
+    return 0 if state == "completed" else 12
+
+
+def cmd_wait(a):
+    root = project_root(a.cwd)
+    ids = a.run_id if isinstance(a.run_id, (list, tuple)) else [a.run_id]
+    ids = list(dict.fromkeys(ids))  # 去重，保持顺序
+    deadline = time.time() + max(10, a.timeout)
+    if len(ids) == 1:
+        rdir = run_dir_of(root, ids[0])
+        state, st = current_state(rdir)
+        while state in ACTIVE_STATES and time.time() < deadline:
+            time.sleep(3)
+            state, st = current_state(rdir)
+        if state in ACTIVE_STATES:
+            print("还在运行（%s）。这不是失败：请再次运行 peer wait %s --cwd \"%s\"，不要重新 ask。" % (STATE_CN[state], ids[0], root))
+            sys.exit(10)
+        sys.exit(_print_run_result(rdir, state))
+    # 多个编号：同时等待，哪个先结束先输出哪个
+    rdirs = {rid: run_dir_of(root, rid) for rid in ids}
+    pending = list(ids)
+    codes = {}
+    while pending:
+        for rid in list(pending):
+            state, _st = current_state(rdirs[rid])
+            if state not in ACTIVE_STATES:
+                print("\n==================== %s ====================" % rid)
+                codes[rid] = _print_run_result(rdirs[rid], state)
+                pending.remove(rid)
+        if not pending or time.time() >= deadline:
+            break
+        time.sleep(3)
+    print("\n==================== 汇总 ====================")
+    for rid in ids:
+        if rid in codes:
+            print("- %s：%s" % (rid, {0: "完成", 11: "状态未知（不要自动重发）", 12: "失败或未完整完成"}[codes[rid]]))
+        else:
+            state, _st = current_state(rdirs[rid])
+            print("- %s：%s" % (rid, STATE_CN.get(state, state)))
+    if any(c == 11 for c in codes.values()):
+        sys.exit(11)
+    if pending:
+        print("还有 %d 个在运行。这不是失败：请只对它们再次运行 peer wait %s --cwd \"%s\"，不要重新 ask。"
+              % (len(pending), " ".join(pending), root))
+        sys.exit(10)
+    sys.exit(12 if any(c == 12 for c in codes.values()) else 0)
 
 
 def cmd_status(a):
@@ -2368,15 +2693,24 @@ def cmd_doctor(a):
         sys.exit(3)
     else:
         print("- 全局熔断停机锁：未触发（安全正常）")
-    if os.path.exists(IMAGE_COOLDOWN_PATH):
+    lo, hi = image_launch_gap(cfg)
+    print("- Codex 出图并发：最多 %d 路（config.json 的 image_concurrency）；任意两次启动间隔随机 %g–%g 秒；排队最长 %d 秒"
+          % (image_concurrency(cfg), lo, hi, int(image_queue_timeout(cfg))))
+    for i, busy, owner in image_slot_status(cfg):
+        if busy:
+            print("  - 槽位 %d：占用中（%s）" % (i, owner.get("run_id") or "未知运行，可能是旧版 peer"))
+        else:
+            print("  - 槽位 %d：空闲%s" % (i, "" if i < image_concurrency(cfg) else "（超出当前并发数，不再分配）"))
+    tdata = read_json(IMAGE_THROTTLE_PATH, None)
+    if isinstance(tdata, dict) and tdata.get("last_launch_ts"):
         try:
-            with open(IMAGE_COOLDOWN_PATH, "r", encoding="utf-8") as f:
-                cdata = json.load(f)
-            last_ts = float(cdata.get("timestamp", 0))
-            elapsed = time.time() - last_ts
-            print("- 生图冷却状态：最近出图 %s（距今 %.1f 秒）" % (cdata.get("time", "未知"), elapsed))
+            remain = float(tdata.get("next_allowed_ts") or 0) - time.time()
+            print("  - 最近一次出图启动：%s（%s）；%s" % (
+                datetime.datetime.fromtimestamp(float(tdata["last_launch_ts"])).isoformat(timespec="seconds"),
+                tdata.get("last_run_id", ""), ("下次允许启动还需 %.0f 秒" % remain) if remain > 0 else "现在可以启动"))
         except Exception:
             pass
+    print("  - 节流只控制 Codex 出图进程的启动；Codex 内部何时真正调用生图工具，peer 控制不了")
     extra_ok, extra_bad = child_env_extra(cfg)
     if extra_ok:
         # 只显示变量名：代理地址里可能带用户名和密码
@@ -2518,7 +2852,7 @@ def main():
     wg = k.add_mutually_exclusive_group()
     wg.add_argument("--web", action="store_true", help="只读调用 Claude 时本次开放 WebSearch / WebFetch（默认跟随 config，开放）")
     wg.add_argument("--no-web", action="store_true", help="只读调用 Claude 时本次关闭 WebSearch / WebFetch（审阅外部或不可信代码时建议使用）")
-    w = sp.add_parser("wait"); w.add_argument("run_id"); w.add_argument("--cwd", required=True)
+    w = sp.add_parser("wait"); w.add_argument("run_id", nargs="+"); w.add_argument("--cwd", required=True)
     w.add_argument("--timeout", type=int, default=540)
     s = sp.add_parser("status"); s.add_argument("run_id", nargs="?"); s.add_argument("--cwd", required=True)
     f = sp.add_parser("freeze"); f.add_argument("plan"); f.add_argument("--cwd", required=True); f.add_argument("--quote", default="")

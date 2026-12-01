@@ -31,5 +31,11 @@
   "codex_disable_apps": false,
   "claude_read_web": true,
   "child_env": {},
-  "claude_exec_sandbox": true
+  "claude_exec_sandbox": true,
+  "image_concurrency": 1,
+  "image_queue_timeout_seconds": 1200,
+  "image_launch_gap_seconds": [
+    10,
+    20
+  ]
 }
