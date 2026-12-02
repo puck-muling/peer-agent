@@ -460,7 +460,7 @@ This existing demo cover contains robot image generation and a redrawn interface
 
 After writing code, we often want another model to check it. Copying code, switching windows, and moving feedback back is tedious. PeerAgent connects that step to the existing session using local signed-in CLIs.
 
-It comes from the author's day-to-day multi-agent coding. Real calls (reviews, edits, sandbox enforcement) have been verified on the author's Mac (Apple Silicon); CI runs the unit tests and a clean install on macOS and Linux, but has no accounts and makes no real model calls. If something breaks on another machine or OS, please open an issue.
+It comes from the author's day-to-day multi-agent coding. Real calls (reviews, edits, sandbox enforcement) have been verified on the author's Mac (Apple Silicon); GitHub Actions CI runs the unit tests and a clean install on macOS and Linux, but the cloud CI environment has no accounts and makes no real model calls. If something breaks on another machine or OS, please open an issue.
 
 If you want a dependable, safe, and cost-controlled second pair of eyes across your existing AI coding CLIs, PeerAgent is built for you.
 
